@@ -36,6 +36,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     IBook public immutable book;
     /// @notice Most the vault takes from depositors. Fixed at deploy.
     uint256 public immutable depositCap;
+    /// @notice Nobody can withdraw past the point where this share of the money that stays stands behind positions.
+    ///         Fixed at deploy, a little above the level where new positions are refused. Without it, someone could make the
+    ///         vault look large for a day, sell it risk priced for that size, and leave the others holding it.
+    uint256 public immutable exitUtil;
     uint8 internal immutable _decimals;
 
     struct Request {
@@ -49,6 +53,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     uint256 public totalOwed;
     uint256 internal _gain;
     uint256 internal _gainAt;
+    uint256 internal _gainEnd;
 
     event Deposit(address indexed sender, address indexed receiver, uint256 assets, uint256 shares);
     event WithdrawRequested(address indexed owner, uint256 shares, uint256 readyAt);
@@ -65,7 +70,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     error TooLate();
     error FundsReserved();
 
-    constructor(IERC20Metadata asset_, IERC20 aToken_, ITydroPool pool_, IBook book_, uint256 depositCap_)
+    constructor(IERC20Metadata asset_, IERC20 aToken_, ITydroPool pool_, IBook book_, uint256 depositCap_, uint256 exitUtil_)
         ERC20(string.concat("Parity ", asset_.symbol(), " Vault"), string.concat("p", asset_.symbol()))
     {
         asset = asset_;
@@ -73,6 +78,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         pool = pool_;
         book = book_;
         depositCap = depositCap_;
+        exitUtil = exitUtil_;
         _decimals = asset_.decimals() + 6;
         IERC20(asset_).forceApprove(address(pool_), type(uint256).max);
     }
@@ -99,13 +105,21 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
 
     /// @notice Gains from early closes still to be shared out.
     function pendingGain() public view returns (uint256) {
-        uint256 age = block.timestamp - _gainAt;
-        return age >= GAIN_PERIOD ? 0 : _gain * (GAIN_PERIOD - age) / GAIN_PERIOD;
+        return block.timestamp >= _gainEnd ? 0 : _gain * (_gainEnd - block.timestamp) / (_gainEnd - _gainAt);
+    }
+
+    /// @notice Depositors' money that is not waiting to leave. New positions are priced and limited against this.
+    function stayingAssets() external view returns (uint256) {
+        return convertToAssets(totalSupply() - balanceOf(address(this)));
     }
 
     function shareGain(uint256 amount) external onlyBook {
-        _gain = pendingGain() + amount;
+        // What was already on its way keeps its own pace: the new end is the average of both, weighted by amount.
+        uint256 pending = pendingGain();
+        uint256 left = pending == 0 ? 0 : _gainEnd - block.timestamp;
+        _gain = pending + amount;
         _gainAt = block.timestamp;
+        _gainEnd = block.timestamp + (pending * left + amount * GAIN_PERIOD) / _gain;
     }
 
     /// @notice Money not set aside for the largest possible payout of every open position.
@@ -113,8 +127,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         return grossAssets().saturatingSub(book.reserved());
     }
 
+    /// @notice Shares for a deposit made now. A newcomer pays for gains still to be shared out, so they gain nothing from
+    ///         work done before they came. For the first days their shares can be worth slightly less than they paid.
     function convertToShares(uint256 assets) public view returns (uint256) {
-        return assets.mulDiv(totalSupply() + VIRTUAL_SHARES, totalAssets() + 1);
+        return assets.mulDiv(totalSupply() + VIRTUAL_SHARES, totalAssets() + pendingGain() + 1);
     }
 
     function convertToAssets(uint256 shares) public view returns (uint256) {
@@ -171,9 +187,12 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         emit Withdraw(msg.sender, assets, shares);
     }
 
-    /// @notice The most that can leave now without touching money that backs open positions.
+    /// @notice The most that can leave now without touching money that backs open positions, or leaving those who stay
+    ///         with more risk than `exitUtil` allows.
     function maxWithdrawable() public view returns (uint256) {
-        return Math.min(freeAssets(), totalAssets().saturatingSub(book.atRisk()));
+        // Most that open positions could still cost depositors: from the start, or on top of what is already counted.
+        uint256 risk = Math.min(book.atRisk(), book.reserved().saturatingSub(book.liabilities()));
+        return Math.min(freeAssets(), totalAssets().saturatingSub(risk.mulDiv(1e18, exitUtil, Math.Rounding.Ceil)));
     }
 
     function pay(address to, uint256 amount) external onlyBook {

@@ -16,7 +16,7 @@ import {ParityFaucet} from "../src/testnet/ParityFaucet.sol";
 
 /// @notice Everything, on Ink Sepolia, with a stand-in for Tydro.
 contract DeployTestnet is Script {
-    uint256 constant WINDOW = 30 minutes; // 6 hours on mainnet
+    uint256 constant WINDOW = 30 minutes; // 24 hours on mainnet
     uint256 constant SEED = 1_000_000e6;
 
     function run() external {
@@ -30,16 +30,20 @@ contract DeployTestnet is Script {
         TimelockController timelock = new TimelockController(48 hours, proposers, executors, address(0));
 
         ParityToken token = new ParityToken(me);
-        BurnAuction auction = new BurnAuction(token, 1_000_000e18);
         ParityFaucet faucet = new ParityFaucet(token);
         token.transfer(address(faucet), 100_000_000e18);
 
+        string[3] memory names = ["Test USDT0", "Test USDG", "Test USDC"];
+        string[3] memory symbols = ["tUSDT0", "tUSDG", "tUSDC"];
         TestTydro tydro = new TestTydro();
+        address[] memory fees = new address[](3);
+        for (uint256 i; i < 3; ++i) {
+            fees[i] = address(new TestStable(names[i], symbols[i], address(tydro)));
+        }
+        BurnAuction auction = new BurnAuction(token, 1_000_000e18, fees);
         RateOracle oracle = new RateOracle(tydro, WINDOW, 0);
         PositionRenderer renderer = new PositionRenderer();
 
-        string[3] memory names = ["Test USDT0", "Test USDG", "Test USDC"];
-        string[3] memory symbols = ["tUSDT0", "tUSDG", "tUSDC"];
         // Close to what Tydro's three markets paid and charged in late December 2026.
         uint64[3] memory supplyRate = [uint64(0.0343e18), 0.021e18, 0.0326e18];
         uint64[3] memory borrowRate = [uint64(0.0405e18), 0.0635e18, 0.063e18];
@@ -47,7 +51,7 @@ contract DeployTestnet is Script {
         string memory markets = "m";
         string memory list;
         for (uint256 i; i < 3; ++i) {
-            TestStable s = new TestStable(names[i], symbols[i], address(tydro));
+            TestStable s = TestStable(fees[i]);
             address a = tydro.list(address(s), supplyRate[i], borrowRate[i], 0.12e18, uint40(i * 61 hours));
             books[i] = new ParityBook(
                 IERC20Metadata(address(s)), IERC20(a), oracle, 25_000_000e6, address(timelock), me, address(auction), renderer,

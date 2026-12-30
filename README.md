@@ -20,13 +20,15 @@ can cost. Not deployed on mainnet yet.
 - **EARN** takes a deposit and pays it back with an exact amount of interest.
 
 Everything is paid in full at the start. The vault sets aside the largest possible payout. Positions end at a 00:00 UTC and
-settle on that midnight's index, whoever settles and however late.
+settle on that midnight's index, whoever settles and however late. If nobody records a midnight within six hours of it, its
+index is set cautiously: never above what the rate before the silence would have given. Recording it is one call to `poke`.
 
 ## What must always hold
 
 1. `vault.grossAssets() >= book.reserved()`, give or take a few units of aToken rounding.
 2. `reserved` is exactly the sum of `maxPayout + fee` over open positions, and returns to zero when all have ended.
-3. Nobody can stop a holder closing or settling, or a depositor withdrawing money that backs nothing. One address the token
+3. Nobody can stop a holder closing or settling, or a depositor withdrawing money that backs nothing, down to `exitUtil`:
+   those who stay never end up with positions using more than that share of their money (50% on mainnet). One address the token
    refuses to pay never blocks anyone else (`owed`, `payOwed`).
 4. No setting changes the value of a position that is already open.
 5. Opening and closing at once never makes money. Closing early never pays for a rise in rates that has not accrued.
@@ -42,6 +44,12 @@ settle on that midnight's index, whoever settles and however late.
 - **Tydro is trusted.** A loss there is a loss here. When it has no cash, payouts are made in its aToken.
 - **The token issuers are trusted.** If one blocks the vault itself, its money is stuck.
 - **Fee-on-transfer and rebasing assets are not supported.** Mainnet uses USDC only.
+- **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
+  carry every loss up to the second they claim, losses build up slowly, and money that is waiting does not count when new
+  positions are priced or limited.
+- **A newcomer's shares are worth slightly less than they paid for up to a week** when a gain from an early close is still
+  being shared out. They get it back as that gain arrives.
+- **A pause needs 48 hours to lift**, because only the governor can. Closing, settling and withdrawing go on meanwhile.
 - **Capacity can be filled** by anyone who pays for positions. Each kind has its own limit, so one never blocks the others.
 - Liabilities inside one strike are netted over positions opened on different days, so the share price can be slightly high
   until they settle. This never affects whether payouts are covered.

@@ -21,6 +21,8 @@ contract BurnAuction is ReentrancyGuardTransient {
     uint256 public startPrice;
     uint256 public startTime;
     uint256 public totalBurned;
+    /// @notice Tokens that fees arrive in. Only taking one of these restarts the price.
+    mapping(address => bool) public isFee;
 
     event Bought(address indexed buyer, uint256 indexed epoch, uint256 burned, address[] assets, uint256[] amounts);
 
@@ -29,10 +31,13 @@ contract BurnAuction is ReentrancyGuardTransient {
     error NotAFee();
     error NothingToBuy();
 
-    constructor(ParityToken token_, uint256 startPrice_) {
+    constructor(ParityToken token_, uint256 startPrice_, address[] memory fees) {
         token = token_;
         startPrice = startPrice_;
         startTime = block.timestamp;
+        for (uint256 i; i < fees.length; ++i) {
+            isFee[fees[i]] = true;
+        }
     }
 
     function price() public view returns (uint256) {
@@ -57,9 +62,9 @@ contract BurnAuction is ReentrancyGuardTransient {
             if (assets[i] == address(token)) revert NotAFee();
             amounts[i] = IERC20(assets[i]).balanceOf(address(this));
             IERC20(assets[i]).safeTransfer(to, amounts[i]);
-            got += amounts[i];
+            if (isFee[assets[i]]) got += amounts[i];
         }
-        // An empty purchase would restart the price for free.
+        // An empty purchase, or one of a worthless token, would restart the price for free.
         if (got == 0) revert NothingToBuy();
         emit Bought(msg.sender, epoch_, paid, assets, amounts);
     }

@@ -88,7 +88,9 @@ contract DeployMainnet is Script {
         proposers[0] = admin;
         address[] memory executors = new address[](1); // address(0): anyone may execute once the wait is over
         timelock = new TimelockController(48 hours, proposers, executors, address(0));
-        auction = new BurnAuction(new ParityToken(treasury), 1_000_000e18);
+        address[] memory fees = new address[](1);
+        fees[0] = Ink.USDC;
+        auction = new BurnAuction(new ParityToken(treasury), 1_000_000e18, fees);
         book = new ParityBook(
             IERC20Metadata(Ink.USDC), IERC20(aToken), oracle, DEPOSIT_CAP, address(timelock), guardian, address(auction), new PositionRenderer(), Ink.settings()
         );

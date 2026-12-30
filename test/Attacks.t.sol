@@ -239,7 +239,9 @@ contract AttacksTest is Base {
     }
 
     function test_auctionCannotBeResetForFree() public {
-        BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18);
+        address[] memory fees = new address[](1);
+        fees[0] = address(usd);
+        BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18, fees);
         skip(4 days);
         vm.expectRevert(BurnAuction.NothingToBuy.selector);
         a.buy(new address[](0), bob, 0, 0);

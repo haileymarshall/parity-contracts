@@ -298,7 +298,9 @@ contract ParityTest is Base {
 
     function test_burnAuction() public {
         ParityToken t = new ParityToken(alice);
-        BurnAuction a = new BurnAuction(t, 1_000_000e18);
+        address[] memory fees = new address[](1);
+        fees[0] = address(usd);
+        BurnAuction a = new BurnAuction(t, 1_000_000e18, fees);
         usd.transfer(address(a), 500e6);
         address[] memory list = new address[](1);
         list[0] = address(usd);

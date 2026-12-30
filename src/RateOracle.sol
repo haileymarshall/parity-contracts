@@ -27,8 +27,10 @@ contract RateOracle {
     /// @notice How many days the slow average reaches back. Nothing opens until that much history exists. Zero turns it
     ///         off, for test networks only.
     uint256 public immutable anchorDays;
-    /// @notice An average that would have to reach further back than this is not used.
-    uint256 public constant maxLookback = 7 days;
+    /// @notice A midnight first recorded later than this after the fact is fixed cautiously: see `_at`.
+    uint256 public constant LATE = 6 hours;
+    /// @notice `poke` handles at most about this many missed days in one call; `catchUp` works through more.
+    uint256 public constant MAX_DAYS = 200;
 
     mapping(address asset => Observation[SLOTS]) internal _ring;
     mapping(address asset => uint256) public count;
@@ -55,18 +57,61 @@ contract RateOracle {
             uint256 today = block.timestamp / 1 days;
             uint256 day = last.time / 1 days + 1;
             if (day > today && block.timestamp < last.time + window / SPACING_DIVISOR) return (supplyIndex, borrowIndex);
-            uint256 span = block.timestamp - last.time;
+            uint256 before = _growth(asset, n);
             for (; day <= today; ++day) {
-                uint256 dt = day * 1 days - last.time;
-                midnight[asset][day] = Indexes(
-                    uint128(last.supplyIndex + (supplyIndex - last.supplyIndex) * dt / span),
-                    uint128(last.borrowIndex + (borrowIndex - last.borrowIndex) * dt / span)
-                );
+                midnight[asset][day] = _at(last, before, day, supplyIndex, borrowIndex);
             }
         }
         _ring[asset][n % SLOTS] = Observation(uint40(block.timestamp), uint104(supplyIndex), uint104(borrowIndex));
         count[asset] = n + 1;
         emit Observed(asset, supplyIndex, borrowIndex);
+    }
+
+    /// @notice After a very long silence, record the oldest `MAX_DAYS` missed midnights, so that catching up never needs
+    ///         more gas than one transaction may use. Call until it reverts, then `poke` works again.
+    function catchUp(address asset) external {
+        uint256 n = count[asset];
+        if (n == 0) revert NotReady();
+        Observation memory last = _ring[asset][(n - 1) % SLOTS];
+        uint256 day = last.time / 1 days + 1;
+        uint256 to = day + MAX_DAYS;
+        if (to > block.timestamp / 1 days) revert NotReady();
+        (uint256 s, uint256 b) = current(asset);
+        uint256 before = _growth(asset, n);
+        Indexes memory x;
+        for (; day <= to; ++day) {
+            x = _at(last, before, day, s, b);
+            midnight[asset][day] = x;
+        }
+        _ring[asset][n % SLOTS] = Observation(uint40(to * 1 days), uint104(x.supply), uint104(x.borrow));
+        count[asset] = n + 1;
+        emit Observed(asset, x.supply, x.borrow);
+    }
+
+    /// @dev Indexes at a midnight between the last reading and now: on a straight line between the two. When that
+    ///      midnight is long past, the line also carries interest charged after it, and a holder could wait to see whether
+    ///      that helps them. So the borrow index then grows no faster than it did before the silence. Anyone can avoid this by
+    ///      recording a midnight within `LATE`.
+    function _at(Observation memory last, uint256 before, uint256 day, uint256 s, uint256 b) internal view returns (Indexes memory x) {
+        uint256 dt = day * 1 days - last.time;
+        uint256 span = block.timestamp - last.time;
+        x.supply = uint128(last.supplyIndex + (s - last.supplyIndex) * dt / span);
+        uint256 line = last.borrowIndex + (b - last.borrowIndex) * dt / span;
+        if (span - dt > LATE) {
+            uint256 cautious = last.borrowIndex + before * dt / RateMath.WAD;
+            if (cautious < line) line = cautious;
+        }
+        x.borrow = uint128(line);
+    }
+
+    /// @dev How fast the borrow index grew before reading number `n`, over at least an hour: index a second, in WAD.
+    function _growth(address asset, uint256 n) internal view returns (uint256) {
+        Observation memory last = _ring[asset][(n - 1) % SLOTS];
+        for (uint256 i = n - 1; i != 0 && i + SLOTS > n; --i) {
+            Observation memory o = _ring[asset][(i - 1) % SLOTS];
+            if (last.time - o.time >= 1 hours) return uint256(last.borrowIndex - o.borrowIndex) * RateMath.WAD / (last.time - o.time);
+        }
+        return type(uint128).max; // no history to compare with
     }
 
     /// @notice Borrow index at 00:00 UTC of a day that has begun. If nobody has recorded that day yet, this is exactly
@@ -77,10 +122,9 @@ contract RateOracle {
         uint256 n = count[asset];
         if (n == 0 || day > block.timestamp / 1 days) revert NotReady();
         Observation memory last = _ring[asset][(n - 1) % SLOTS];
-        uint256 at = day * 1 days;
-        if (at <= last.time) revert NotReady();
-        (, uint256 borrowIndex) = current(asset);
-        return last.borrowIndex + (borrowIndex - last.borrowIndex) * (at - last.time) / (block.timestamp - last.time);
+        if (day * 1 days <= last.time) revert NotReady();
+        (uint256 s, uint256 b) = current(asset);
+        return _at(last, _growth(asset, n), day, s, b).borrow;
     }
 
     function current(address asset) public view returns (uint256 supplyIndex, uint256 borrowIndex) {
@@ -88,7 +132,8 @@ contract RateOracle {
         borrowIndex = pool.getReserveNormalizedVariableDebt(asset);
     }
 
-    /// @notice Time-averaged yearly rates over at least `window`.
+    /// @notice Time-averaged yearly rates over at least `window`. After a quiet spell it reaches back to the last reading
+    ///         before it, however old: a longer average is harder to push, and nobody is kept from closing.
     function average(address asset) public view returns (bool ready, uint256 supplyRate, uint256 borrowRate) {
         uint256 n = count[asset];
         uint256 oldest = n > SLOTS ? n - SLOTS : 0;
@@ -97,7 +142,6 @@ contract RateOracle {
             Observation memory o = _ring[asset][(i - 1) % SLOTS];
             uint256 age = block.timestamp - o.time;
             if (age < window) continue;
-            if (age > maxLookback) return (false, 0, 0);
             supplyRate = (s - o.supplyIndex) * RateMath.WAD / o.supplyIndex * RateMath.YEAR / age;
             borrowRate = (b - o.borrowIndex) * RateMath.WAD / o.borrowIndex * RateMath.YEAR / age;
             return (true, supplyRate, borrowRate);
