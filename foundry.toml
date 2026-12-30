@@ -9,7 +9,6 @@ optimizer_runs = 400
 via_ir = true
 bytecode_hash = "none"
 cbor_metadata = false
-fs_permissions = [{ access = "read-write", path = "./deployments" }]
 remappings = ["@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/", "forge-std/=lib/forge-std/src/"]
 
 [profile.default.fuzz]
@@ -22,3 +21,7 @@ fail_on_revert = false
 
 [lint]
 lint_on_build = false
+
+# Only the deploy scripts write files: FOUNDRY_PROFILE=deploy forge script ...
+[profile.deploy]
+fs_permissions = [{ access = "read-write", path = "./deployments" }]
