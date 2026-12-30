@@ -104,12 +104,13 @@ contract RateOracle {
         x.borrow = uint128(line);
     }
 
-    /// @dev How fast the borrow index grew before reading number `n`, over at least an hour: index a second, in WAD.
+    /// @dev How fast the borrow index grew before reading number `n`, over at least `window`, so that one high or low hour
+    ///      changes little: index a second, in WAD.
     function _growth(address asset, uint256 n) internal view returns (uint256) {
         Observation memory last = _ring[asset][(n - 1) % SLOTS];
         for (uint256 i = n - 1; i != 0 && i + SLOTS > n; --i) {
             Observation memory o = _ring[asset][(i - 1) % SLOTS];
-            if (last.time - o.time >= 1 hours) return uint256(last.borrowIndex - o.borrowIndex) * RateMath.WAD / (last.time - o.time);
+            if (last.time - o.time >= window) return uint256(last.borrowIndex - o.borrowIndex) * RateMath.WAD / (last.time - o.time);
         }
         return type(uint128).max; // no history to compare with
     }

@@ -33,7 +33,7 @@ contract GainClockProof is Test {
             oracle.poke(address(usd));
         }
         ParityBook.Params memory p = ParityBook.Params({
-            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, headroom: 0.1e18, maxUtil: 0.4e18,
+            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18,
             maxEarn: 0.045e18, minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
         });
         book = new ParityBook(
@@ -52,11 +52,20 @@ contract GainClockProof is Test {
     }
 
 
+    /// Money counts only once it has settled.
+    function _settle() internal {
+        for (uint256 i; i < 29; ++i) {
+            skip(6 hours);
+            book.roll();
+        }
+    }
+
     /// GAIN_PERIOD says a gain from an early close reaches depositors within 7 days. Any outsider who closes a 10 USDC
     /// position once an hour restarts the clock for everything still pending, so most of it is still withheld.
     function test_gainReachesDepositorsWithinGainPeriod() public {
         vm.prank(lp);
         vault.deposit(250_000e6, lp, 0);
+        _settle();
         vm.startPrank(alice);
         (uint256 id,) = book.open(ParityBook.Kind.LOCK, 180 days, 500_000e6, 0, 10e18, type(uint256).max, 0, alice);
         book.close(id, 0);

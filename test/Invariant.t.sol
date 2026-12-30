@@ -104,6 +104,12 @@ contract InvariantTest is Base {
         assertEq(sum, book.reserved());
     }
 
+    /// Nobody is ever owed more than was set aside for them.
+    function invariant_owedStaysWithinReserves() public {
+        book.roll();
+        assertLe(book.liabilities(), book.reserved() + 200);
+    }
+
     /// Once everyone has left, nothing is still owed and depositors own all that remains.
     function invariant_booksCloseClean() public {
         uint256 snap = vm.snapshotState();

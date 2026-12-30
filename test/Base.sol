@@ -27,7 +27,7 @@ abstract contract Base is Test {
     ParityBook.Kind constant CAP = ParityBook.Kind.CAP;
 
     function defaults() internal pure returns (ParityBook.Params memory) {
-        return ParityBook.Params({width: 0.03e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.04e18, headroom: 0.2e18, maxUtil: 0.8e18, maxEarn: 0.08e18, minBorrow: 0.02e18, maxLock: 20_000_000e6, maxDeposit: 20_000_000e6, maxCap: 20_000_000e6});
+        return ParityBook.Params({width: 0.03e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.04e18, ceiling: 0.25e18, maxUtil: 0.8e18, maxEarn: 0.08e18, minBorrow: 0.02e18, maxLock: 20_000_000e6, maxDeposit: 20_000_000e6, maxCap: 20_000_000e6});
     }
 
     function anchorDays() internal pure virtual returns (uint256) {
@@ -64,6 +64,16 @@ abstract contract Base is Test {
     function lpDeposit(uint256 amount) internal {
         vm.prank(lp);
         vault.deposit(amount, lp, 0);
+        settleMoney();
+    }
+
+    /// New positions count on money only once it has been here for up to a week.
+    function settleMoney() internal virtual {
+        if (vault.settleTime() == 0) return;
+        for (uint256 i; i < 7 * 4 + 1; ++i) {
+            skip(6 hours);
+            book.roll();
+        }
     }
 
     function openAs(address who, ParityBook.Kind k, uint256 term, uint256 n, uint256 strike)

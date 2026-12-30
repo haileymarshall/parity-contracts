@@ -19,6 +19,9 @@ interface IRenderer {
 ///         CAP: pay a premium up front, receive the floating borrow rate above a strike. EARN: deposit, receive a
 ///         fixed rate. All of them are paid for in full when they open, and the vault sets aside the largest amount it
 ///         could owe on each. So there is no margin, no liquidation and no price feed, and every payout is covered.
+/// @dev    Payouts do not follow Tydro's borrow index itself but a meter that copies it and never grows faster than
+///         `ceiling` a year. Because of that no position can ever owe more than its own `maxPayout`, and positions can be
+///         counted together without one hiding what another is owed.
 contract ParityBook is ERC721, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using Math for uint256;
@@ -34,7 +37,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint64 feeRate; // yearly fee on the notional
         uint64 feeShare; // part of the fee that goes to the fee sink; the rest stays with depositors
         uint64 vol; // yearly standard deviation of the rate, prices caps
-        uint64 headroom; // how far above the strike (or the market, for a lock) payouts reach
+        uint64 ceiling; // Tydro's rate counts up to this much a year. Fixed at deploy
         uint64 maxUtil; // share of depositor money that may stand behind positions
         uint64 maxEarn; // no fixed deposit pays more than this, whatever Tydro's rate says
         uint64 minBorrow; // locks and caps are never priced as if the borrow rate were below this
@@ -53,7 +56,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint64 strike; // caps only
         uint128 notional;
         uint128 paid; // premium kept by the vault, or the deposit
-        uint128 startIndex; // borrow index at the start
+        uint128 startIndex; // meter at the start
         uint128 maxPayout;
         uint128 fee; // earn only: fee for the sink, taken when the position ends
         // What the position was priced with. Closing early uses these too, so no later setting or price push can make an
@@ -70,7 +73,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint256 notional;
         uint256 strikeRate; // sum of notional * strike / YEAR, WAD per second
         uint256 strikeRateStart;
-        uint256 maxPayout;
     }
 
     struct EarnAgg {
@@ -84,7 +86,15 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         mapping(uint256 strike => Agg) cap;
         EarnAgg earn;
         uint256 frozen; // still owed to positions that matured this day
+        uint128 end; // meter at this midnight, once it has passed
         uint32 count;
+    }
+
+    /// @dev Borrow index with its growth limited to `ceiling`, and the reading it was last moved with.
+    struct Meter {
+        uint104 value;
+        uint104 seen;
+        uint40 at;
     }
 
     struct Quote {
@@ -106,6 +116,8 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     RateOracle public immutable oracle;
     ParityVault public immutable vault;
     uint256 public immutable minNotional;
+    /// @notice Most of Tydro's yearly rate that ever counts for a payout.
+    uint256 public immutable ceiling;
     /// @notice Owns the settings. Meant to be a timelock.
     address public immutable governor;
     /// @notice Can stop new positions from opening. Can do nothing else; only the governor can allow them again.
@@ -118,8 +130,8 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     uint256 public nextId = 1;
     uint256 public lastDay;
     uint256 public reserved;
-    uint256 public atRisk;
     uint256 public frozenTotal;
+    Meter public meter;
     Agg public locks;
     /// @notice Caps are kept apart by strike, so one far from paying never hides what is owed on another.
     mapping(uint256 strike => Agg) public caps;
@@ -168,13 +180,16 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     ) ERC721(string.concat("Parity ", asset_.symbol(), " Positions"), string.concat("PARITY-", asset_.symbol())) {
         asset = asset_;
         oracle = oracle_;
-        vault = new ParityVault(asset_, aToken_, oracle_.pool(), IBook(address(this)), depositCap, Math.min(uint256(params_.maxUtil) * 5 / 4, WAD));
+        vault = new ParityVault(asset_, aToken_, oracle_.pool(), IBook(address(this)), depositCap, Math.min(uint256(params_.maxUtil) * 5 / 4, WAD), oracle_.anchorDays() * 12 hours);
         governor = governor_;
         guardian = guardian_;
         feeSink = feeSink_;
         renderer = renderer_;
         minNotional = 10 * 10 ** asset_.decimals();
         lastDay = block.timestamp / 1 days;
+        ceiling = params_.ceiling;
+        (, uint256 index) = oracle_.current(address(asset_));
+        meter = Meter(1e27, uint104(index), uint40(block.timestamp));
         _setParams(params_);
     }
 
@@ -204,6 +219,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     /// @notice Price a position. `strike` is only used by caps.
     function quote(Kind kind, uint256 term, uint256 notional, uint256 strike) public view returns (Quote memory q) {
         if (!isTerm(term)) revert BadTerm();
+        if (kind == Kind.CAP ? !isStrike(strike) : strike != 0) revert BadStrike();
         Params memory p = params;
         q.maturity = maturityOf(term);
         uint256 t = q.maturity - block.timestamp;
@@ -220,25 +236,23 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             q.cost = notional;
             q.maxPayout = notional + notional.mulDiv(q.rate * t, WAD * YEAR);
         } else {
-            uint256 ceiling;
             if (borrowHigh < p.minBorrow) borrowHigh = p.minBorrow;
-            if (kind == Kind.CAP) {
-                if (!isStrike(strike)) revert BadStrike();
-                ceiling = strike + p.headroom;
-            } else {
-                if (strike != 0) revert BadStrike();
-                ceiling = borrowHigh + p.headroom;
-            }
-            q.maxPayout = notional.mulDiv((ceiling - strike) * t, WAD * YEAR);
+            // The most the meter can grow by, compounding included: e^x - 1 is never above x / (1 - x / 2).
+            uint256 x = ceiling * t / YEAR;
+            x = x.mulDiv(2 * WAD, 2 * WAD - x, Math.Rounding.Ceil);
+            q.maxPayout = notional.mulDiv(x - strike * t / YEAR, WAD);
+            uint256 top = x * YEAR / t;
             // Tydro's debt compounds, so a flat rate charges more than rate times time. The price has to include that.
-            uint256 x = borrowHigh * t / YEAR;
+            x = borrowHigh * t / YEAR;
             borrowHigh = borrowHigh.mulDiv(WAD + x / 2 + x * x / (6 * WAD), WAD, Math.Rounding.Ceil);
-            uint256 fair = _expected(borrowHigh, int256(strike), int256(ceiling), RateMath.scale(p.vol, t));
+            uint256 fair = _expected(borrowHigh, int256(strike), int256(top), RateMath.scale(p.vol, t));
             uint256 paid = notional.mulDiv(fair * t, WAD * YEAR);
             uint256 spread;
             (q.utilization, spread) = _spread(p.width, q.maxPayout.saturatingSub(paid));
             q.rate = fair + spread + p.feeRate;
             q.cost = notional.mulDiv(q.rate * t, WAD * YEAR, Math.Rounding.Ceil);
+            // Never sell what cannot pay back what it costs.
+            if (q.cost > q.maxPayout) revert NoRate();
         }
     }
 
@@ -246,12 +260,20 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         return RateMath.callRate(int256(f), k, s) - Math.min(RateMath.callRate(int256(f), c, s), RateMath.callRate(int256(f), k, s));
     }
 
-    /// @dev Priced at the middle of the move, so splitting a trade into slices saves nothing.
+    /// @dev Priced at the middle of the move, so splitting a trade into slices saves nothing. The price looks at money that
+    ///      has been here for days, so it cannot be lowered with a deposit that leaves again, nor raised by asking to leave
+    ///      and changing one's mind. The limit also leaves out money that is waiting to leave.
     function _spread(uint256 width, uint256 extra) internal view returns (uint256 utilization, uint256 spread) {
-        uint256 equity = vault.stayingAssets();
-        if (equity == 0) return (type(uint128).max, 0);
-        utilization = (atRisk + extra).mulDiv(WAD, equity, Math.Rounding.Ceil);
-        spread = width.mulDiv(2 * atRisk + extra, 2 * equity, Math.Rounding.Ceil);
+        (uint256 settled, uint256 staying) = vault.backing();
+        if (staying == 0) return (type(uint128).max, 0);
+        uint256 risk = atRisk();
+        utilization = (risk + extra).mulDiv(WAD, staying, Math.Rounding.Ceil);
+        spread = width.mulDiv(2 * risk + extra, 2 * settled, Math.Rounding.Ceil);
+    }
+
+    /// @notice Most that open positions can still cost depositors, on top of what is already counted as owed.
+    function atRisk() public view returns (uint256) {
+        return reserved.saturatingSub(_liabilities());
     }
 
     // ------------------------------------------------------------------ open
@@ -284,7 +306,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         // Bits 57 and 60 of Aave's reserve settings: frozen and paused.
         if (oracle.pool().getReserveData(address(asset)).configuration & (1 << 57 | 1 << 60) != 0) revert TydroFull();
 
-        (, uint256 index) = oracle.current(address(asset));
         uint256 sinkFee = q.fee.mulDiv(params.feeShare, WAD);
         Position memory p = Position({
             kind: kind,
@@ -294,7 +315,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             strike: uint64(strike),
             notional: uint128(notional),
             paid: uint128(kind == Kind.EARN ? notional : q.cost - sinkFee),
-            startIndex: uint128(index),
+            startIndex: meter.value, // `roll` has just brought it up to now
             maxPayout: uint128(q.maxPayout),
             fee: uint128(kind == Kind.EARN ? sinkFee : 0),
             mark: uint64(_mark()),
@@ -339,8 +360,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             if (now_ > p.rate) value = value.saturatingSub(uint256(p.notional).mulDiv((now_ - p.rate) * left, WAD * YEAR, Math.Rounding.Ceil));
         } else {
             // Expected payout at maturity given what has already accrued.
-            (, uint256 index) = oracle.current(address(asset));
-            uint256 accrued = uint256(p.notional).mulDiv(index - p.startIndex, p.startIndex);
+            uint256 accrued = uint256(p.notional).mulDiv(_meterNow() - p.startIndex, p.startIndex);
             uint256 total = done + left;
             int256 soFar = int256(accrued.mulDiv(WAD * YEAR, uint256(p.notional) * left));
             int256 k = int256(uint256(p.strike) * total / left) - soFar;
@@ -367,7 +387,10 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         vault.pay(owner, payout);
         uint256 fee = uint256(p.fee).mulDiv(block.timestamp - p.start, p.maturity - p.start);
         vault.pay(feeSink, fee);
-        _share(carried, _liabilities() + payout + fee);
+        // When less is owed than was counted, depositors get the difference over a few days, so nobody can time a deposit
+        // to catch it.
+        uint256 owed = _liabilities() + payout + fee;
+        if (carried > owed) vault.shareGain(carried - owed);
         emit Closed(id, owner, payout);
     }
 
@@ -377,7 +400,8 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         _requireOwned(id);
         if (block.timestamp < p.maturity) revert NotMatured();
         if (p.kind == Kind.EARN) return p.maxPayout;
-        return _payoff(p, oracle.borrowIndexAt(address(asset), p.maturity / 1 days));
+        uint256 day = p.maturity / 1 days;
+        return _payoff(p, day <= lastDay ? _buckets[day].end : _meterAtMidnight(day));
     }
 
     /// @notice Pay out a matured position to its holder. Anyone may call.
@@ -392,9 +416,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint256 release = b.count == 0 ? b.frozen : Math.min(owed, b.frozen);
         b.frozen -= release;
         frozenTotal -= release;
-        _share(release, owed);
         reserved -= uint256(p.maxPayout) + p.fee;
-        atRisk -= _risk(p);
         openNotional[p.kind] -= p.notional;
         delete _positions[id];
         _burn(id);
@@ -404,46 +426,60 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     }
 
     function _payoff(Position memory p, uint256 endIndex) internal pure returns (uint256 v) {
-        // A midnight fixed late uses a cautious index, which may sit below the start.
-        uint256 floating = uint256(p.notional).mulDiv(endIndex.saturatingSub(p.startIndex), p.startIndex);
+        uint256 floating = uint256(p.notional).mulDiv(endIndex - p.startIndex, p.startIndex);
         uint256 hurdle = uint256(p.notional).mulDiv(uint256(p.strike) * (p.maturity - p.start), WAD * YEAR, Math.Rounding.Ceil);
         v = Math.min(floating.saturatingSub(hurdle), p.maxPayout);
     }
 
     // ------------------------------------------------------------------ accounting
 
+    /// @dev The meter for a reading of the borrow index at a time since it was last moved. Always worked out from that last
+    ///      move, so a midnight fixed cautiously takes nothing from positions that go on past it.
+    function _meterAt(uint256 index, uint256 at) internal view returns (uint256) {
+        Meter memory m = meter;
+        // A midnight fixed late uses a cautious index, which may sit below the last one seen.
+        uint256 growth = index.saturatingSub(m.seen);
+        uint256 most = uint256(m.seen).mulDiv(ceiling * (at - m.at), WAD * YEAR);
+        return m.value + uint256(m.value).mulDiv(Math.min(growth, most), m.seen);
+    }
+
+    function _meterNow() internal view returns (uint256) {
+        (, uint256 index) = oracle.current(address(asset));
+        return _meterAt(index, block.timestamp);
+    }
+
+    function _meterAtMidnight(uint256 day) internal view returns (uint256) {
+        return _meterAt(oracle.borrowIndexAt(address(asset), day), day * 1 days);
+    }
+
     /// @notice Fix the result of every day that has ended. Runs before anything that moves money; anyone may call.
     function roll() public {
         oracle.poke(address(asset));
         uint256 today = block.timestamp / 1 days;
         uint256 day = lastDay;
-        if (day == today) return;
-        uint256 carried = _liabilities();
         while (day < today) {
             Bucket storage b = _buckets[++day];
             if (b.count == 0) continue;
-            (, uint256 index) = oracle.midnight(address(asset), day);
+            uint256 value = _meterAtMidnight(day);
             uint256 at = day * 1 days;
-            uint256 owed = _earnOwed(b.earn, at) + _payerOwed(b.lock, index, at);
+            uint256 owed = _earnOwed(b.earn, at) + _payerOwed(b.lock, value, at);
             _subEarn(earns, b.earn);
             _sub(locks, b.lock);
             for (uint256 i; i < STRIKES; ++i) {
                 Agg memory c = b.cap[strikeAt(i)];
                 if (c.notional == 0) continue;
-                owed += _payerOwed(c, index, at);
+                owed += _payerOwed(c, value, at);
                 _sub(caps[strikeAt(i)], c);
             }
+            b.end = uint128(value);
             b.frozen = owed;
             frozenTotal += owed;
         }
         lastDay = today;
-        _share(carried, _liabilities());
-    }
-
-    /// @dev When what is owed turns out lower than what was counted, depositors get the difference over a few days, like any
-    ///      other gain, so nobody can time a deposit to catch it.
-    function _share(uint256 counted, uint256 owed) internal {
-        if (counted > owed) vault.shareGain(counted - owed);
+        if (meter.at != block.timestamp) {
+            (, uint256 index) = oracle.current(address(asset));
+            meter = Meter(uint104(_meterAt(index, block.timestamp)), uint104(index), uint40(block.timestamp));
+        }
     }
 
     /// @notice Everything accrued to position holders so far: deposits with interest, unearned premiums, and floating
@@ -453,11 +489,11 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     }
 
     function _liabilities() internal view returns (uint256 sum) {
-        (, uint256 index) = oracle.current(address(asset));
-        sum = frozenTotal + _earnOwed(earns, block.timestamp) + _payerOwed(locks, index, block.timestamp);
+        uint256 value = _meterNow();
+        sum = frozenTotal + _earnOwed(earns, block.timestamp) + _payerOwed(locks, value, block.timestamp);
         for (uint256 i; i < STRIKES; ++i) {
             Agg memory c = caps[strikeAt(i)];
-            if (c.notional != 0) sum += _payerOwed(c, index, block.timestamp);
+            if (c.notional != 0) sum += _payerOwed(c, value, block.timestamp);
         }
     }
 
@@ -465,16 +501,11 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         return a.principal + (a.rate * at).saturatingSub(a.rateStart) / WAD;
     }
 
-    function _payerOwed(Agg memory a, uint256 index, uint256 at) internal pure returns (uint256) {
+    function _payerOwed(Agg memory a, uint256 value, uint256 at) internal pure returns (uint256) {
         uint256 unearned = a.premiumRateMat.saturatingSub(a.premiumRate * at) / WAD;
-        uint256 floating = a.units.mulDiv(index, UNIT).saturatingSub(a.notional);
+        uint256 floating = a.units.mulDiv(value, UNIT).saturatingSub(a.notional);
         uint256 hurdle = (a.strikeRate * at).saturatingSub(a.strikeRateStart) / WAD;
-        // Payouts stop at their ceiling, so what is owed does too.
-        return Math.min(unearned + floating.saturatingSub(hurdle), a.maxPayout);
-    }
-
-    function _risk(Position memory p) internal pure returns (uint256) {
-        return (uint256(p.maxPayout) + p.fee).saturatingSub(p.paid);
+        return unearned + floating.saturatingSub(hurdle);
     }
 
     function _book(Position memory p, bool add) internal {
@@ -493,7 +524,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         } else {
             uint256 r = uint256(p.paid) * WAD / (p.maturity - p.start);
             uint256 k = uint256(p.notional) * p.strike / YEAR;
-            Agg memory a = Agg(r, r * p.maturity, uint256(p.notional).mulDiv(UNIT, p.startIndex), p.notional, k, k * p.start, p.maxPayout);
+            Agg memory a = Agg(r, r * p.maturity, uint256(p.notional).mulDiv(UNIT, p.startIndex), p.notional, k, k * p.start);
             (Agg storage g, Agg storage h) = p.kind == Kind.LOCK ? (locks, b.lock) : (caps[p.strike], b.cap[p.strike]);
             if (add) {
                 _add(g, a);
@@ -505,12 +536,10 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         }
         if (add) {
             reserved += whole;
-            atRisk += _risk(p);
             openNotional[p.kind] += p.notional;
             ++b.count;
         } else {
             reserved -= whole;
-            atRisk -= _risk(p);
             openNotional[p.kind] -= p.notional;
             --b.count;
         }
@@ -523,7 +552,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         g.notional += a.notional;
         g.strikeRate += a.strikeRate;
         g.strikeRateStart += a.strikeRateStart;
-        g.maxPayout += a.maxPayout;
     }
 
     function _sub(Agg storage g, Agg memory a) internal {
@@ -533,7 +561,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         g.notional -= a.notional;
         g.strikeRate -= a.strikeRate;
         g.strikeRateStart -= a.strikeRateStart;
-        g.maxPayout -= a.maxPayout;
     }
 
     function _addEarn(EarnAgg storage g, EarnAgg memory a) internal {
@@ -622,7 +649,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     function _setParams(Params memory p) internal {
         if (
             p.width < 0.02e18 || p.width > 0.2e18 || p.feeRate > 0.01e18 || p.feeShare > WAD || p.vol < 0.04e18 || p.vol > 0.3e18
-                || p.headroom < 0.05e18 || p.headroom > 0.3e18 || p.maxUtil > 0.9e18 || p.maxUtil > vault.exitUtil() || p.maxEarn > 0.15e18
+                || p.ceiling != ceiling || ceiling < 0.2e18 || ceiling > 0.5e18 || uint256(p.maxUtil) * 5 / 4 > vault.exitUtil() || p.maxEarn > 0.15e18
                 || p.minBorrow > 0.1e18
         ) revert OutOfBounds();
         params = p;

@@ -33,7 +33,7 @@ contract LatePokeProof is Test {
             oracle.poke(address(usd));
         }
         ParityBook.Params memory p = ParityBook.Params({
-            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, headroom: 0.1e18, maxUtil: 0.4e18,
+            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18,
             maxEarn: 0.045e18, minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
         });
         book = new ParityBook(
@@ -67,11 +67,20 @@ contract LatePokeProof is Test {
         vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
     }
 
+    /// Money counts only once it has settled.
+    function _settle() internal {
+        for (uint256 i; i < 29; ++i) {
+            skip(6 hours);
+            book.roll();
+        }
+    }
+
     /// README: positions "settle on that midnight's index, whoever settles and however late". With no reading between
     /// three days before maturity and three days after, what Tydro charged after maturity is paid to the holder.
     function test_ratesAfterMaturityAreNotPaid() public {
         vm.prank(lp);
         vault.deposit(250_000e6, lp, 0);
+        _settle();
         (sx, bx) = oracle.current(address(usd));
         _run(0.034e18, 0.05e18, 1 hours);
         book.roll();

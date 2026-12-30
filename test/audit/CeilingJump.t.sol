@@ -33,7 +33,7 @@ contract CeilingJumpTest is Test {
         oracle = new RateOracle(tydro, 24 hours, 7); // as DeployOracle
         // Ink.settings() and DEPOSIT_CAP from script/DeployMainnet.s.sol
         ParityBook.Params memory p = ParityBook.Params({
-            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, headroom: 0.1e18, maxUtil: 0.4e18,
+            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18,
             maxEarn: 0.045e18, minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
         });
         book = new ParityBook(
@@ -75,6 +75,7 @@ contract CeilingJumpTest is Test {
     function test_sharePriceStepsUpAtMidnightForALateDepositor() public {
         vm.prank(lp);
         vault.deposit(100_000e6, lp, 0);
+        _hold(0.04e18, 0.06e18, 8 days); // let the money settle
 
         // A: 7 days, will run above its ceiling. B: 180 days, has headroom to spare.
         vm.prank(alice);

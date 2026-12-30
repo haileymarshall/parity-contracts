@@ -46,6 +46,11 @@ contract AttacksTest is Base {
         }
     }
 
+    function settleMoney() internal override {
+        super.settleMoney();
+        (supplyX, borrowX) = oracle.current(address(usd));
+    }
+
     function _refuse(address who) internal {
         vm.mockCallRevert(address(usd), abi.encodeWithSelector(IERC20.transfer.selector, who), "blocked");
     }
@@ -243,7 +248,11 @@ contract AttacksTest is Base {
         fees[0] = address(usd);
         BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18, fees);
         skip(4 days);
+        uint256 price = a.price();
+        vm.startPrank(alice);
+        a.token().approve(address(a), price);
         vm.expectRevert(BurnAuction.NothingToBuy.selector);
-        a.buy(new address[](0), bob, 0, 0);
+        a.buy(new address[](0), alice, 0, price);
+        vm.stopPrank();
     }
 }

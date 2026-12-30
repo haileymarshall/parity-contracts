@@ -3,11 +3,11 @@ pragma solidity ^0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
+import {ParityTimelock} from "../src/ParityTimelock.sol";
 import {ParityToken} from "../src/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
@@ -24,10 +24,7 @@ contract DeployTestnet is Script {
         vm.startBroadcast();
         address me = msg.sender;
 
-        address[] memory proposers = new address[](1);
-        proposers[0] = me;
-        address[] memory executors = new address[](1); // address(0): anyone may execute once the wait is over
-        TimelockController timelock = new TimelockController(48 hours, proposers, executors, address(0));
+        ParityTimelock timelock = new ParityTimelock(me);
 
         ParityToken token = new ParityToken(me);
         ParityFaucet faucet = new ParityFaucet(token);
@@ -55,7 +52,7 @@ contract DeployTestnet is Script {
             address a = tydro.list(address(s), supplyRate[i], borrowRate[i], 0.12e18, uint40(i * 61 hours));
             books[i] = new ParityBook(
                 IERC20Metadata(address(s)), IERC20(a), oracle, 25_000_000e6, address(timelock), me, address(auction), renderer,
-                ParityBook.Params({width: 0.03e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.04e18, headroom: 0.2e18, maxUtil: 0.8e18, maxEarn: 0.08e18, minBorrow: 0.02e18, maxLock: 2_000_000e6, maxDeposit: 2_000_000e6, maxCap: 2_000_000e6})
+                ParityBook.Params({width: 0.03e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.04e18, ceiling: 0.25e18, maxUtil: 0.8e18, maxEarn: 0.08e18, minBorrow: 0.02e18, maxLock: 2_000_000e6, maxDeposit: 2_000_000e6, maxCap: 2_000_000e6})
             );
             oracle.poke(address(s));
             ParityVault v = books[i].vault();

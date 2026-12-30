@@ -122,12 +122,17 @@ contract ParityTest is Base {
         lpDeposit(1_000_000e6);
         uint256 fair = book.quote(LOCK, 30 days, 100_000e6, 0).cost;
         ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
-        d.currentVariableBorrowRate = 0.9e27;
+        d.currentVariableBorrowRate = 0.15e27;
         d.currentLiquidityRate = 0.8e27;
         vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
         assertGt(book.quote(LOCK, 30 days, 100_000e6, 0).cost, fair);
         (, , , uint256 hi) = oracle.band(address(usd));
-        assertEq(hi, 0.9e18);
+        assertEq(hi, 0.15e18);
+        // past the ceiling nothing is sold at all
+        d.currentVariableBorrowRate = 0.9e27;
+        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.expectRevert(ParityBook.NoRate.selector);
+        book.quote(LOCK, 30 days, 100_000e6, 0);
         // pushing it to zero cannot make a lock cheaper, nor a deposit pay more
         d.currentVariableBorrowRate = 0;
         d.currentLiquidityRate = 0;

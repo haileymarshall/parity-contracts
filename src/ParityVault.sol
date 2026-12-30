@@ -40,6 +40,8 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     ///         Fixed at deploy, a little above the level where new positions are refused. Without it, someone could make the
     ///         vault look large for a day, sell it risk priced for that size, and leave the others holding it.
     uint256 public immutable exitUtil;
+    /// @notice Money counts towards the price of new positions once it has been here for one to two of these. Fixed at deploy.
+    uint256 public immutable settleTime;
     uint8 internal immutable _decimals;
 
     struct Request {
@@ -54,6 +56,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     uint256 internal _gain;
     uint256 internal _gainAt;
     uint256 internal _gainEnd;
+    // Fewest shares there were during period number `_period`, each `settleTime` long, and during the one before it.
+    uint256 internal _period;
+    uint256 internal _low;
+    uint256 internal _lowBefore;
 
     event Deposit(address indexed sender, address indexed receiver, uint256 assets, uint256 shares);
     event WithdrawRequested(address indexed owner, uint256 shares, uint256 readyAt);
@@ -69,8 +75,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     error NotReadyYet();
     error TooLate();
     error FundsReserved();
+    error NoExit();
+    error NotHere();
 
-    constructor(IERC20Metadata asset_, IERC20 aToken_, ITydroPool pool_, IBook book_, uint256 depositCap_, uint256 exitUtil_)
+    constructor(IERC20Metadata asset_, IERC20 aToken_, ITydroPool pool_, IBook book_, uint256 depositCap_, uint256 exitUtil_, uint256 settleTime_)
         ERC20(string.concat("Parity ", asset_.symbol(), " Vault"), string.concat("p", asset_.symbol()))
     {
         asset = asset_;
@@ -78,7 +86,9 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         pool = pool_;
         book = book_;
         depositCap = depositCap_;
+        if (exitUtil_ == 0) revert NoExit();
         exitUtil = exitUtil_;
+        settleTime = settleTime_;
         _decimals = asset_.decimals() + 6;
         IERC20(asset_).forceApprove(address(pool_), type(uint256).max);
     }
@@ -108,9 +118,30 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         return block.timestamp >= _gainEnd ? 0 : _gain * (_gainEnd - block.timestamp) / (_gainEnd - _gainAt);
     }
 
-    /// @notice Depositors' money that is not waiting to leave. New positions are priced and limited against this.
-    function stayingAssets() external view returns (uint256) {
-        return convertToAssets(totalSupply() - balanceOf(address(this)));
+    /// @notice Depositors' money that new positions can count on. `settled` has been here for days, and sets the price.
+    ///         `staying` is the part of it that would be left if everyone waiting to leave had gone, and sets the limit.
+    function backing() external view returns (uint256 settled, uint256 staying) {
+        (uint256 low, uint256 before) = _lows();
+        low = Math.min(low, before);
+        settled = convertToAssets(low);
+        staying = convertToAssets(Math.min(low, totalSupply() - balanceOf(address(this))));
+    }
+
+    function _lows() internal view returns (uint256 low, uint256 before) {
+        low = totalSupply();
+        if (settleTime == 0) return (low, low); // test networks only
+        uint256 period = block.timestamp / settleTime;
+        if (period == _period) return (_low, _lowBefore);
+        before = period == _period + 1 ? _low : low; // nothing has changed since an older period
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        // Shares sent here by mistake could never be taken out again. A request moves them without coming through here.
+        if (to == address(this)) revert NotHere();
+        if (from != address(0) && to != address(0)) return super._update(from, to, value);
+        (uint256 low, uint256 before) = _lows();
+        super._update(from, to, value);
+        if (settleTime != 0) (_period, _low, _lowBefore) = (block.timestamp / settleTime, Math.min(low, totalSupply()), before);
     }
 
     function shareGain(uint256 amount) external onlyBook {
@@ -155,7 +186,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed.
     function requestWithdraw(uint256 shares) external nonReentrant {
         if (shares == 0) revert ZeroAmount();
-        _transfer(msg.sender, address(this), shares);
+        super._update(msg.sender, address(this), shares);
         Request storage r = requests[msg.sender];
         r.shares += uint128(shares);
         r.readyAt = uint40(block.timestamp + WITHDRAW_DELAY);
@@ -177,6 +208,8 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         if (block.timestamp < r.readyAt) revert NotReadyYet();
         if (block.timestamp > r.readyAt + CLAIM_WINDOW) revert TooLate();
         book.roll();
+        // Nobody is left to share gains with, so the last to leave takes them.
+        if (shares == totalSupply()) _gain = 0;
         assets = convertToAssets(shares);
         if (assets < minAssets) revert Slippage();
         if (assets > maxWithdrawable()) revert FundsReserved();
@@ -190,9 +223,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     /// @notice The most that can leave now without touching money that backs open positions, or leaving those who stay
     ///         with more risk than `exitUtil` allows.
     function maxWithdrawable() public view returns (uint256) {
-        // Most that open positions could still cost depositors: from the start, or on top of what is already counted.
-        uint256 risk = Math.min(book.atRisk(), book.reserved().saturatingSub(book.liabilities()));
-        return Math.min(freeAssets(), totalAssets().saturatingSub(risk.mulDiv(1e18, exitUtil, Math.Rounding.Ceil)));
+        return Math.min(freeAssets(), totalAssets().saturatingSub(book.atRisk().mulDiv(1e18, exitUtil, Math.Rounding.Ceil)));
     }
 
     function pay(address to, uint256 amount) external onlyBook {

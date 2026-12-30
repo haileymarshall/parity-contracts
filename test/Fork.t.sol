@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 import {Test, console} from "forge-std/Test.sol";
 import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {ParityTimelock} from "../src/ParityTimelock.sol";
 import {DeployMainnet, Ink} from "../script/DeployMainnet.s.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
 import {RateOracle} from "../src/RateOracle.sol";
@@ -37,7 +37,7 @@ contract ForkTest is Test {
     function _run(address asset) internal {
         address aToken = TYDRO.getReserveData(asset).aTokenAddress;
         RateOracle oracle = new RateOracle(TYDRO, 6 hours, 7);
-        ParityBook.Params memory p = ParityBook.Params(0.03e18, 0.002e18, 0.5e18, 0.04e18, 0.2e18, 0.8e18, 0.08e18, 0.02e18, 1_000_000e6, 1_000_000e6, 1_000_000e6);
+        ParityBook.Params memory p = ParityBook.Params(0.03e18, 0.002e18, 0.5e18, 0.04e18, 0.25e18, 0.8e18, 0.08e18, 0.02e18, 1_000_000e6, 1_000_000e6, 1_000_000e6);
         ParityBook book = new ParityBook(IERC20Metadata(asset), IERC20(aToken), oracle, 1_000_000e6, address(1), address(2), address(3), IRenderer(new PositionRenderer()), p);
         ParityVault vault = book.vault();
         vm.prank(aToken);
@@ -47,13 +47,13 @@ contract ForkTest is Test {
         oracle.poke(asset);
         vm.expectRevert(RateOracle.NotReady.selector);
         oracle.band(asset);
+        vault.deposit(30_000e6, address(this), 0);
+        assertApproxEqAbs(vault.grossAssets(), 30_000e6, 3);
         for (uint256 i; i < 8 * 4; ++i) {
             skip(6 hours);
             oracle.poke(asset);
         }
         skip(1 hours);
-        vault.deposit(30_000e6, address(this), 0);
-        assertApproxEqAbs(vault.grossAssets(), 30_000e6, 3);
         bool full = IERC20(asset).balanceOf(address(vault)) != 0;
         console.log(full ? "Tydro is at its deposit limit" : "Tydro is taking deposits");
         (uint256 a, ParityBook.Quote memory q) = book.open(ParityBook.Kind.LOCK, 30 days, 100_000e6, 0, 1e18, type(uint256).max, 0, address(5));
@@ -84,13 +84,10 @@ contract ForkTest is Test {
     function test_mainnetLaunch() public {
         DeployMainnet d = new DeployMainnet();
         RateOracle oracle = new RateOracle(TYDRO, 24 hours, 7);
-        vm.expectRevert(RateOracle.NotReady.selector);
+        vm.expectRevert("no readings yet");
         d.deploy(oracle, address(1), address(2), address(3));
-        for (uint256 i; i < 9; ++i) {
-            oracle.poke(Ink.USDC);
-            skip(1 days);
-        }
-        (ParityBook book, ParityOrders orders,, TimelockController lock) = d.deploy(oracle, address(1), address(2), address(3));
+        oracle.poke(Ink.USDC);
+        (ParityBook book, ParityOrders orders,, ParityTimelock lock) = d.deploy(oracle, address(1), address(2), address(3));
         assertEq(book.governor(), address(lock));
         assertEq(lock.getMinDelay(), 48 hours);
         assertTrue(orders.isBook(address(book)));
@@ -100,6 +97,12 @@ contract ForkTest is Test {
         IERC20(Ink.USDC).approve(address(book), type(uint256).max);
         IERC20(Ink.USDC).approve(address(vault), type(uint256).max);
         vault.deposit(20_000e6, address(this), 0);
+        vm.expectRevert(RateOracle.NotReady.selector);
+        book.quote(ParityBook.Kind.LOCK, 30 days, 5_000e6, 0);
+        for (uint256 i; i < 9; ++i) {
+            skip(1 days);
+            oracle.poke(Ink.USDC);
+        }
         for (uint256 k; k < 3; ++k) {
             ParityBook.Kind kind = ParityBook.Kind(k);
             (uint256 id, ParityBook.Quote memory q) =

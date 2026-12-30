@@ -33,7 +33,7 @@ contract JitDepositProof is Test {
             oracle.poke(address(usd));
         }
         ParityBook.Params memory p = ParityBook.Params({
-            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, headroom: 0.1e18, maxUtil: 0.4e18,
+            width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18,
             maxEarn: 0.045e18, minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
         });
         book = new ParityBook(
@@ -51,17 +51,26 @@ contract JitDepositProof is Test {
         }
     }
 
+    /// Money counts only once it has settled.
+    function _settle() internal {
+        for (uint256 i; i < 29; ++i) {
+            skip(6 hours);
+            book.roll();
+        }
+    }
+
     /// A deposit made for one day lets its owner open positions the real depositors could never back, at a spread
     /// priced on the borrowed size, and then leave. Utilisation must stay inside maxUtil (40%) once they are gone.
     function test_oneDayDepositMustNotLeaveDepositorsPastMaxUtil() public {
         vm.prank(lp);
         vault.deposit(60_000e6, lp, 0);
+        _settle();
         // Against the 60,000 that really stays, a 500,000 lock for 180 days is refused: 41% > 40%.
         ParityBook.Quote memory alone = book.quote(ParityBook.Kind.LOCK, 180 days, 500_000e6, 0);
         assertGt(alone.utilization, 0.4e18, "refused on real deposits");
 
         vm.startPrank(eve);
-        uint256 shares = vault.deposit(190_000e6, eve, 0);
+        uint256 shares = vault.deposit(189_000e6, eve, 0);
         vault.requestWithdraw(shares);
         skip(1 days);
         uint256 lockCost;
@@ -86,7 +95,10 @@ contract JitDepositProof is Test {
         vm.prank(lp);
         vault.deposit(60_000e6, lp, 0);
         vm.startPrank(eve);
-        uint256 shares = vault.deposit(190_000e6, eve, 0);
+        uint256 shares = vault.deposit(189_000e6, eve, 0);
+        vm.stopPrank();
+        _settle();
+        vm.startPrank(eve);
         book.open(ParityBook.Kind.LOCK, 180 days, 500_000e6, 0, 10e18, type(uint256).max, 0, eve);
         book.open(ParityBook.Kind.CAP, 180 days, 500_000e6, 0.04e18, 10e18, type(uint256).max, 0, eve);
         vault.requestWithdraw(shares);

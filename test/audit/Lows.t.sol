@@ -37,6 +37,11 @@ contract AuditLowsTest is Base {
         (sx, bx) = oracle.current(address(usd));
     }
 
+    function settleMoney() internal override {
+        super.settleMoney();
+        (sx, bx) = oracle.current(address(usd));
+    }
+
     function rates(uint256 s, uint256 b, uint256 time) internal {
         ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
@@ -92,12 +97,13 @@ contract AuditLowsTest is Base {
     function test_8_aWorthlessTokenDoesNotRestartTheAuction() public {
         address[] memory list = new address[](1);
         list[0] = address(usd);
-        BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18, list);
+        BurnAuction a = new BurnAuction(new ParityToken(address(this)), 1_000_000e18, list);
+        a.token().approve(address(a), type(uint256).max);
         usd.transfer(address(a), 5_000e6);
         skip(4 days);
         list[0] = address(new Worthless());
         vm.expectRevert(BurnAuction.NothingToBuy.selector);
-        a.buy(list, bob, 0, 0);
+        a.buy(list, bob, 0, 1_000e18);
         assertEq(a.epoch(), 0);
     }
 
@@ -179,7 +185,7 @@ contract AuditLowsTest is Base {
         vm.expectRevert(ParityBook.OutOfBounds.selector);
         book.setParams(p);
         p = defaults();
-        p.headroom = 0.5e18;
+        p.ceiling = 0.3e18; // fixed at deploy
         vm.expectRevert(ParityBook.OutOfBounds.selector);
         book.setParams(p);
         vm.stopPrank();
@@ -200,7 +206,7 @@ contract AuditLowsTest is Base {
             rates(0, 0, 1 days);
             oracle.poke(address(usd));
         }
-        rates(0.1e18, 0.5e18, 50 minutes); // too soon for a new reading, so the last one still says the rate was zero
+        rates(0.05e18, 0.15e18, 50 minutes); // too soon for a new reading, so the last one still says the rate was zero
         (uint256 id, ParityBook.Quote memory q) = openAs(alice, LOCK, 7 days, 10_000e6, 0);
         rates(0, 0, q.maturity + 2 days - block.timestamp);
         uint256 shown = book.settleValue(id);

@@ -9,19 +9,23 @@ can cost. Not deployed on mainnet yet.
 | `ParityBook` | One per market. Prices, opens, closes and settles positions (ERC-721), and counts what is owed |
 | `ParityVault` | One per market. Holds all the money and supplies it to Tydro. Its depositors take the other side of every position |
 | `ParityOrders` | Limit orders with money in escrow. No owner |
-| `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them |
+| `ParityTimelock` | Owns the settings. A change waits 48 hours, and that wait can never be shortened |
+| `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
 | `PositionRenderer` | On-chain image for a position |
 | `testnet/` | Stand-in for Tydro and free test tokens. Never deployed on mainnet |
 
 ## How a position works
 
-- **LOCK** pays `notional * (borrowIndex(end) / borrowIndex(start) - 1)`, up to a ceiling. The buyer pays a fixed amount now.
-- **CAP** pays the part of the same amount that is above a strike, up to a ceiling. Five strikes.
+- **LOCK** pays `notional * (borrowIndex(end) / borrowIndex(start) - 1)`. The buyer pays a fixed amount now.
+- **CAP** pays the part of the same amount that is above a strike. Five strikes.
 - **EARN** takes a deposit and pays it back with an exact amount of interest.
 
 Everything is paid in full at the start. The vault sets aside the largest possible payout. Positions end at a 00:00 UTC and
-settle on that midnight's index, whoever settles and however late. If nobody records a midnight within six hours of it, its
-index is set cautiously: never above what the rate before the silence would have given. Recording it is one call to `poke`.
+settle on that midnight's index, whoever settles and however late. Growth of the index above a fixed yearly rate, `ceiling`
+(20% on mainnet), does not count, so what a position is owed never passes what was set aside for it.
+
+If nobody records a midnight within six hours of it, its index is set cautiously: never above what the rate before the silence
+would have given. Recording it is one call to `poke`.
 
 ## What must always hold
 
@@ -34,12 +38,19 @@ index is set cautiously: never above what the rate before the silence would have
 5. Opening and closing at once never makes money. Closing early never pays for a rise in rates that has not accrued.
 6. The governor (a 48 hour timelock) cannot take money out, only change prices for new positions inside hard limits, the
    guardian and the fee sink.
+7. Positions are priced only on money that has been in the vault for several days (3.5 to 7 on mainnet). A visit of a day or two
+   changes no price, and neither does asking to leave and changing one's mind.
 
 ## Known and accepted
 
 - **Someone rich can hold Tydro's rate up for a long time.** The oracle limits what a push of hours can do. A push held until
   maturity really is what Tydro charged, so it is paid. `maxLock`, `maxCap` and `maxDeposit` are set far below the cash idle in
   Tydro's market, so that holding it costs more than it pays.
+- **Tydro's admins set its rates.** On 30 December 2026 USDC cost a flat 6.30% however much was borrowed, so nobody else can move
+  it. When they do, it moves in one step, and prices here only look back: whoever hears first can buy at the old price, up to
+  `maxLock` and `maxCap`. The guardian watches Tydro's rate settings and pauses new positions when they change.
+- **When rates fall, depositors can take out less for a while.** Positions can then still cost them more than on the first day,
+  and those who stay must never carry more than `exitUtil`.
 - **The governor is trusted to set sensible prices** for new positions, 48 hours ahead and in public.
 - **Tydro is trusted.** A loss there is a loss here. When it has no cash, payouts are made in its aToken.
 - **The token issuers are trusted.** If one blocks the vault itself, its money is stuck.

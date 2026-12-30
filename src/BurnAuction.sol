@@ -7,13 +7,15 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 import {ParityToken} from "./ParityToken.sol";
 
 /// @notice Protocol fees land here and can leave only one way: someone burns PARITY for them. The price of the whole
-///         pot falls in a straight line to zero over an epoch, so the first person who finds it worth it takes it.
+///         pot falls in a straight line over an epoch, down to `MIN_PRICE`, so the first person who finds it worth it takes
+///         it. If it is never worth that much, it waits and grows.
 ///         No owner, no exchange, no slippage to sandwich.
 contract BurnAuction is ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
 
     uint256 public constant EPOCH = 3 days;
-    uint256 public constant MIN_START = 1_000e18;
+    uint256 public constant MIN_PRICE = 1_000e18;
+    uint256 public constant MIN_START = 2_000e18;
     uint256 public constant MAX_START = 1_000_000_000e18;
 
     ParityToken public immutable token;
@@ -42,7 +44,8 @@ contract BurnAuction is ReentrancyGuardTransient {
 
     function price() public view returns (uint256) {
         uint256 age = block.timestamp - startTime;
-        return age >= EPOCH ? 0 : startPrice * (EPOCH - age) / EPOCH;
+        uint256 line = age >= EPOCH ? 0 : startPrice * (EPOCH - age) / EPOCH;
+        return line < MIN_PRICE ? MIN_PRICE : line;
     }
 
     /// @notice Burn `price()` PARITY and take all of the listed fee tokens held here.
@@ -55,7 +58,7 @@ contract BurnAuction is ReentrancyGuardTransient {
         startTime = block.timestamp;
         ++epoch;
         totalBurned += paid;
-        if (paid != 0) token.burnFrom(msg.sender, paid);
+        token.burnFrom(msg.sender, paid);
         uint256 got;
         uint256[] memory amounts = new uint256[](assets.length);
         for (uint256 i; i < assets.length; ++i) {

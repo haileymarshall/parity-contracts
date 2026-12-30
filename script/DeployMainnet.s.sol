@@ -3,10 +3,10 @@ pragma solidity ^0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook} from "../src/ParityBook.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
+import {ParityTimelock} from "../src/ParityTimelock.sol";
 import {ParityToken} from "../src/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
@@ -16,14 +16,15 @@ library Ink {
     ITydroPool internal constant TYDRO = ITydroPool(0x2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA);
     address internal constant USDC = 0x2D270e6886d130D724215A266106e6832161EAEd;
 
-    /// @dev Sized against Tydro's USDC market on 30 December 2026: 19.9M supplied, 8.4M of it idle.
+    /// @dev Sized against Tydro's USDC market on 30 December 2026: 19.9M supplied, 8.4M of it idle. That day its borrow rate was
+    ///      a flat 6.30% however much is borrowed, so only Tydro's admins could move it. The guardian should pause when they do.
     function settings() internal pure returns (ParityBook.Params memory) {
         return ParityBook.Params({
             width: 0.1e18,
             feeRate: 0.002e18,
             feeShare: 0.5e18,
             vol: 0.08e18,
-            headroom: 0.1e18,
+            ceiling: 0.2e18,
             maxUtil: 0.4e18,
             maxEarn: 0.045e18,
             minBorrow: 0.06e18,
@@ -45,7 +46,8 @@ contract DeployOracle is Script {
     }
 }
 
-/// @notice Step two, once `band` stops reverting. USDC only.
+/// @notice Step two, any time after step one. USDC only. Deposits work at once, so the first money can have settled by the
+///         time the oracle has its week of readings and positions can open.
 contract DeployMainnet is Script {
     uint256 internal constant DEPOSIT_CAP = 250_000e6;
 
@@ -55,7 +57,7 @@ contract DeployMainnet is Script {
         address treasury = vm.envAddress("TREASURY"); // receives the one billion PARITY
         RateOracle oracle = RateOracle(vm.envAddress("ORACLE"));
         vm.startBroadcast();
-        (ParityBook book, ParityOrders orders, BurnAuction auction, TimelockController timelock) = deploy(oracle, admin, guardian, treasury);
+        (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, treasury);
         vm.stopBroadcast();
 
         string memory j = "d";
@@ -76,18 +78,15 @@ contract DeployMainnet is Script {
 
     function deploy(RateOracle oracle, address admin, address guardian, address treasury)
         public
-        returns (ParityBook book, ParityOrders orders, BurnAuction auction, TimelockController timelock)
+        returns (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock)
     {
         require(block.chainid == 57073, "Ink only");
         require(oracle.pool() == Ink.TYDRO && oracle.window() == 24 hours && oracle.anchorDays() == 7, "wrong oracle");
-        oracle.band(Ink.USDC); // reverts until a week of readings exists
+        require(oracle.count(Ink.USDC) != 0, "no readings yet");
         address aToken = Ink.TYDRO.getReserveData(Ink.USDC).aTokenAddress;
         require(IERC20Metadata(Ink.USDC).decimals() == 6, "decimals");
 
-        address[] memory proposers = new address[](1);
-        proposers[0] = admin;
-        address[] memory executors = new address[](1); // address(0): anyone may execute once the wait is over
-        timelock = new TimelockController(48 hours, proposers, executors, address(0));
+        timelock = new ParityTimelock(admin);
         address[] memory fees = new address[](1);
         fees[0] = Ink.USDC;
         auction = new BurnAuction(new ParityToken(treasury), 1_000_000e18, fees);
