@@ -10,6 +10,10 @@ import {RateOracle} from "./RateOracle.sol";
 import {ParityVault, IBook} from "./ParityVault.sol";
 import {RateMath} from "./libraries/RateMath.sol";
 
+/// @dev Positions are added up in seven sorts: fixed deposits, locks, and caps by strike. Kept apart so that a cap far from
+///      paying never hides what is owed on another.
+uint256 constant SORTS = 7;
+
 interface IRenderer {
     function tokenURI(ParityBook book, uint256 id) external view returns (string memory);
 }
@@ -19,8 +23,9 @@ interface IRenderer {
 ///         CAP: pay a premium up front, receive the floating borrow rate above a strike. EARN: deposit, receive a
 ///         fixed rate. All of them are paid for in full when they open, and the vault sets aside the largest amount it
 ///         could owe on each. So there is no margin, no liquidation and no price feed, and every payout is covered.
-/// @dev    Payouts do not follow Tydro's borrow index itself but a meter that copies it and never grows faster than
-///         `ceiling` a year. Because of that no position can ever owe more than its own `maxPayout`, and positions can be
+/// @dev    Payouts do not follow Tydro's borrow index itself but a meter that copies it and never grows by more than one
+///         day's part of `ceiling` in a day. It moves in steps from one recorded midnight to the next, so nobody's calls can
+///         change it. Because of the limit no position can ever owe more than its own `maxPayout`, and positions can be
 ///         counted together without one hiding what another is owed.
 contract ParityBook is ERC721, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
@@ -66,35 +71,38 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint64 feeRate;
     }
 
+    /// @dev Sums over positions of one sort. Fixed deposits use only the last three, with their interest and fee as `strikeRate`.
     struct Agg {
         uint256 premiumRate; // sum of paid / term, WAD per second
         uint256 premiumRateMat; // sum of the same times maturity
         uint256 units; // sum of notional / start index
-        uint256 notional;
+        uint256 notional; // never zero while there are positions
         uint256 strikeRate; // sum of notional * strike / YEAR, WAD per second
         uint256 strikeRateStart;
     }
 
-    struct EarnAgg {
-        uint256 principal;
-        uint256 rate; // sum of principal * rate / YEAR, WAD per second
-        uint256 rateStart;
-    }
-
     struct Bucket {
-        Agg lock;
-        mapping(uint256 strike => Agg) cap;
-        EarnAgg earn;
+        Agg[SORTS] sorts;
+        uint256 whole; // sum of maxPayout + fee
         uint256 frozen; // still owed to positions that matured this day
         uint128 end; // meter at this midnight, once it has passed
         uint32 count;
     }
 
-    /// @dev Borrow index with its growth limited to `ceiling`, and the reading it was last moved with.
+    /// @dev Borrow index with its growth limited to `ceiling`, at the last midnight that was rolled, and the index then.
     struct Meter {
         uint104 value;
         uint104 seen;
         uint40 at;
+    }
+
+    /// @dev The whole book in memory, so that views and `rollTo` walk through ended days with the same code.
+    struct Totals {
+        Agg[SORTS] sorts;
+        uint256 frozen;
+        uint256 ended;
+        Meter meter;
+        Meter careful;
     }
 
     struct Quote {
@@ -131,12 +139,12 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     uint256 public lastDay;
     uint256 public reserved;
     uint256 public frozenTotal;
+    /// @notice The part of `reserved` that belongs to positions that have ended and wait for someone to settle them.
+    uint256 public endedReserved;
     Meter public meter;
-    Agg public locks;
-    /// @notice Caps are kept apart by strike, so one far from paying never hides what is owed on another.
-    mapping(uint256 strike => Agg) public caps;
+    Meter internal _careful;
     mapping(Kind => uint256) public openNotional;
-    EarnAgg public earns;
+    Agg[SORTS] internal _open;
     mapping(uint256 day => Bucket) internal _buckets;
     mapping(uint256 id => Position) internal _positions;
 
@@ -190,6 +198,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         ceiling = params_.ceiling;
         (, uint256 index) = oracle_.current(address(asset_));
         meter = Meter(1e27, uint104(index), uint40(block.timestamp));
+        _careful = meter;
         _setParams(params_);
     }
 
@@ -201,7 +210,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
 
     /// @notice Caps come in five strikes: 4%, 6%, 8%, 10% and 15%.
     function strikeAt(uint256 i) public pure returns (uint256) {
-        return [uint256(0.04e18), 0.06e18, 0.08e18, 0.1e18, 0.15e18][i];
+        return i < STRIKES - 1 ? 0.04e18 + i * 0.02e18 : 0.15e18;
     }
 
     function isStrike(uint256 strike) public pure returns (bool) {
@@ -237,9 +246,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             q.maxPayout = notional + notional.mulDiv(q.rate * t, WAD * YEAR);
         } else {
             if (borrowHigh < p.minBorrow) borrowHigh = p.minBorrow;
-            // The most the meter can grow by, compounding included: e^x - 1 is never above x / (1 - x / 2).
-            uint256 x = ceiling * t / YEAR;
-            x = x.mulDiv(2 * WAD, 2 * WAD - x, Math.Rounding.Ceil);
+            uint256 x = _mostGrowth(q.maturity);
             q.maxPayout = notional.mulDiv(x - strike * t / YEAR, WAD);
             uint256 top = x * YEAR / t;
             // Tydro's debt compounds, so a flat rate charges more than rate times time. The price has to include that.
@@ -256,24 +263,32 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         }
     }
 
+    /// @dev The most the meter can still grow by until `maturity`, compounding included: e^x - 1 is never above
+    ///      x / (1 - x / 2). Counted from the last midnight, because today's allowance may not have been used yet.
+    function _mostGrowth(uint256 maturity) internal view returns (uint256 x) {
+        x = ceiling * (maturity - block.timestamp / 1 days * 1 days) / YEAR;
+        x = x.mulDiv(2 * WAD, 2 * WAD - x, Math.Rounding.Ceil);
+    }
+
     function _expected(uint256 f, int256 k, int256 c, uint256 s) internal pure returns (uint256) {
         return RateMath.callRate(int256(f), k, s) - Math.min(RateMath.callRate(int256(f), c, s), RateMath.callRate(int256(f), k, s));
     }
 
-    /// @dev Priced at the middle of the move, so splitting a trade into slices saves nothing. The price looks at money that
-    ///      has been here for days, so it cannot be lowered with a deposit that leaves again, nor raised by asking to leave
-    ///      and changing one's mind. The limit also leaves out money that is waiting to leave.
+    /// @dev Priced at the middle of the move, so splitting a trade into slices saves nothing. Price and limit look only at
+    ///      money that has been here for days and is not waiting to leave.
     function _spread(uint256 width, uint256 extra) internal view returns (uint256 utilization, uint256 spread) {
-        (uint256 settled, uint256 staying) = vault.backing();
-        if (staying == 0) return (type(uint128).max, 0);
+        uint256 money = vault.backing();
+        if (money == 0) return (type(uint128).max, 0);
         uint256 risk = atRisk();
-        utilization = (risk + extra).mulDiv(WAD, staying, Math.Rounding.Ceil);
-        spread = width.mulDiv(2 * risk + extra, 2 * settled, Math.Rounding.Ceil);
+        utilization = (risk + extra).mulDiv(WAD, money, Math.Rounding.Ceil);
+        spread = width.mulDiv(2 * risk + extra, 2 * money, Math.Rounding.Ceil);
     }
 
-    /// @notice Most that open positions can still cost depositors, on top of what is already counted as owed.
+    /// @notice Most that open positions can still cost depositors, on top of what is already counted as owed. A position
+    ///         that has ended has a fixed result, so it no longer counts, settled or not.
     function atRisk() public view returns (uint256) {
-        return reserved.saturatingSub(_liabilities());
+        Totals memory t = _totals();
+        return (reserved - t.ended).saturatingSub(_owedNow(t));
     }
 
     // ------------------------------------------------------------------ open
@@ -315,7 +330,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             strike: uint64(strike),
             notional: uint128(notional),
             paid: uint128(kind == Kind.EARN ? notional : q.cost - sinkFee),
-            startIndex: meter.value, // `roll` has just brought it up to now
+            startIndex: uint128(meterNow()),
             maxPayout: uint128(q.maxPayout),
             fee: uint128(kind == Kind.EARN ? sinkFee : 0),
             mark: uint64(_mark()),
@@ -352,6 +367,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         if (block.timestamp >= p.maturity) revert Matured();
         uint256 left = p.maturity - block.timestamp;
         uint256 done = block.timestamp - p.start;
+        uint256 most = p.maxPayout;
         (, uint256 supplyHigh, uint256 borrowLow,) = oracle.band(address(asset));
         if (p.kind == Kind.EARN) {
             // Deposit, interest so far, and the gain or loss of handing the rest of the term back at today's rate.
@@ -360,16 +376,23 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             if (now_ > p.rate) value = value.saturatingSub(uint256(p.notional).mulDiv((now_ - p.rate) * left, WAD * YEAR, Math.Rounding.Ceil));
         } else {
             // Expected payout at maturity given what has already accrued.
-            uint256 accrued = uint256(p.notional).mulDiv(_meterNow() - p.startIndex, p.startIndex);
+            uint256 accrued = _floating(p, meterNow());
             uint256 total = done + left;
+            // Never pay for growth that the ceiling leaves no room for any more.
+            most = Math.min(
+                most,
+                (accrued + (p.notional + accrued).mulDiv(_mostGrowth(p.maturity), WAD)).saturatingSub(
+                    uint256(p.notional).mulDiv(uint256(p.strike) * total, WAD * YEAR)
+                )
+            );
             int256 soFar = int256(accrued.mulDiv(WAD * YEAR, uint256(p.notional) * left));
             int256 k = int256(uint256(p.strike) * total / left) - soFar;
-            int256 c = k + int256(uint256(p.maxPayout).mulDiv(WAD * YEAR, uint256(p.notional) * left));
+            int256 c = k + int256(most.mulDiv(WAD * YEAR, uint256(p.notional) * left));
             uint256 rate = _expected(Math.min(borrowLow, p.mark), k, c, RateMath.scale(p.vol, left));
             value = uint256(p.notional).mulDiv(rate * left, WAD * YEAR);
             value = value.saturatingSub(uint256(p.notional).mulDiv(uint256(p.feeRate) * left, WAD * YEAR, Math.Rounding.Ceil));
         }
-        if (value > p.maxPayout) value = p.maxPayout;
+        if (value > most) value = most;
     }
 
     /// @notice Leave early at the vault's price. Always open, also when new positions are paused.
@@ -380,7 +403,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         payout = closeValue(id);
         if (payout < minOut) revert CostTooHigh(payout);
         Position memory p = _positions[id];
-        uint256 carried = _liabilities();
+        uint256 carried = liabilities();
         _book(p, false);
         delete _positions[id];
         _burn(id);
@@ -389,7 +412,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         vault.pay(feeSink, fee);
         // When less is owed than was counted, depositors get the difference over a few days, so nobody can time a deposit
         // to catch it.
-        uint256 owed = _liabilities() + payout + fee;
+        uint256 owed = liabilities() + payout + fee;
         if (carried > owed) vault.shareGain(carried - owed);
         emit Closed(id, owner, payout);
     }
@@ -401,7 +424,12 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         if (block.timestamp < p.maturity) revert NotMatured();
         if (p.kind == Kind.EARN) return p.maxPayout;
         uint256 day = p.maturity / 1 days;
-        return _payoff(p, day <= lastDay ? _buckets[day].end : _meterAtMidnight(day));
+        uint256 end = _buckets[day].end;
+        if (day > lastDay) {
+            (, Meter memory careful) = _meterTo(day);
+            end = careful.value;
+        }
+        return _payoff(p, end);
     }
 
     /// @notice Pay out a matured position to its holder. Anyone may call.
@@ -417,6 +445,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         b.frozen -= release;
         frozenTotal -= release;
         reserved -= uint256(p.maxPayout) + p.fee;
+        endedReserved -= uint256(p.maxPayout) + p.fee;
         openNotional[p.kind] -= p.notional;
         delete _positions[id];
         _burn(id);
@@ -426,153 +455,179 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     }
 
     function _payoff(Position memory p, uint256 endIndex) internal pure returns (uint256 v) {
-        uint256 floating = uint256(p.notional).mulDiv(endIndex - p.startIndex, p.startIndex);
+        uint256 floating = _floating(p, endIndex);
         uint256 hurdle = uint256(p.notional).mulDiv(uint256(p.strike) * (p.maturity - p.start), WAD * YEAR, Math.Rounding.Ceil);
         v = Math.min(floating.saturatingSub(hurdle), p.maxPayout);
     }
 
+    /// @dev A midnight fixed cautiously can lie just below a reading taken shortly before it.
+    function _floating(Position memory p, uint256 value) internal pure returns (uint256) {
+        return uint256(p.notional).mulDiv(value.saturatingSub(p.startIndex), p.startIndex);
+    }
+
     // ------------------------------------------------------------------ accounting
 
-    /// @dev The meter for a reading of the borrow index at a time since it was last moved. Always worked out from that last
-    ///      move, so a midnight fixed cautiously takes nothing from positions that go on past it.
-    function _meterAt(uint256 index, uint256 at) internal view returns (uint256) {
-        Meter memory m = meter;
-        // A midnight fixed late uses a cautious index, which may sit below the last one seen.
+    /// @dev The meter for a reading of the borrow index at a time less than a day after `m`.
+    function _meterAt(Meter memory m, uint256 index, uint256 at) internal view returns (uint256) {
         uint256 growth = index.saturatingSub(m.seen);
         uint256 most = uint256(m.seen).mulDiv(ceiling * (at - m.at), WAD * YEAR);
         return m.value + uint256(m.value).mulDiv(Math.min(growth, most), m.seen);
     }
 
-    function _meterNow() internal view returns (uint256) {
-        (, uint256 index) = oracle.current(address(asset));
-        return _meterAt(index, block.timestamp);
+    /// @dev One step, from a midnight to the next, for both meters. Positions that end there settle on `careful`. The two only
+    ///      differ while the oracle has to fix midnights cautiously, and are one again at the next that was recorded in time.
+    function _next(Meter memory m, Meter memory careful, uint256 day) internal view returns (Meter memory, Meter memory) {
+        (uint256 fixed_, uint256 line) = oracle.borrowIndexAt(address(asset), day);
+        m = _step(m, line, day * 1 days);
+        return (m, fixed_ == line ? m : _step(careful, fixed_, day * 1 days));
     }
 
-    function _meterAtMidnight(uint256 day) internal view returns (uint256) {
-        return _meterAt(oracle.borrowIndexAt(address(asset), day), day * 1 days);
+    function _step(Meter memory m, uint256 index, uint256 at) internal view returns (Meter memory) {
+        return Meter(uint104(_meterAt(m, index, at)), uint104(Math.max(m.seen, index)), uint40(at));
+    }
+
+    function _meterTo(uint256 to) internal view returns (Meter memory m, Meter memory careful) {
+        (m, careful) = (meter, _careful);
+        for (uint256 day = lastDay; day < to;) {
+            (m, careful) = _next(m, careful, ++day);
+        }
+    }
+
+    /// @notice The meter right now.
+    function meterNow() public view returns (uint256) {
+        (, uint256 index) = oracle.current(address(asset));
+        (Meter memory m,) = _meterTo(block.timestamp / 1 days);
+        return _meterAt(m, index, block.timestamp);
+    }
+
+    function _load(Agg[SORTS] storage from) internal view returns (Agg[SORTS] memory s) {
+        for (uint256 i; i < SORTS; ++i) {
+            if (from[i].notional != 0) s[i] = from[i];
+        }
+    }
+
+    /// @dev Move `t` past the midnight of `day`: fix what that day's positions are owed and take them out of the rest.
+    function _endDay(Totals memory t, uint256 day) internal view returns (uint256 owed) {
+        (t.meter, t.careful) = _next(t.meter, t.careful, day);
+        Bucket storage b = _buckets[day];
+        if (b.count == 0) return 0;
+        Agg[SORTS] memory s = _load(b.sorts);
+        owed = _owed(s, t.careful.value, day * 1 days);
+        t.frozen += owed;
+        t.ended += b.whole;
+        for (uint256 i; i < SORTS; ++i) {
+            t.sorts[i] = _mix(t.sorts[i], s[i], false);
+        }
+    }
+
+    function _stored() internal view returns (Totals memory) {
+        return Totals(_load(_open), frozenTotal, endedReserved, meter, _careful);
+    }
+
+    /// @dev The book as it stands now, also when nobody has rolled it past the last midnights yet.
+    function _totals() internal view returns (Totals memory t) {
+        t = _stored();
+        uint256 today = block.timestamp / 1 days;
+        for (uint256 day = lastDay; day < today;) {
+            _endDay(t, ++day);
+        }
     }
 
     /// @notice Fix the result of every day that has ended. Runs before anything that moves money; anyone may call.
     function roll() public {
+        rollTo(type(uint256).max);
+    }
+
+    /// @notice The same, but only up to and including `day`. After months without a call, all of it may need more gas than one
+    ///         transaction may use; then do it in parts. The result is the same.
+    function rollTo(uint256 to) public {
         oracle.poke(address(asset));
-        uint256 today = block.timestamp / 1 days;
+        to = Math.min(to, block.timestamp / 1 days);
         uint256 day = lastDay;
-        while (day < today) {
-            Bucket storage b = _buckets[++day];
-            if (b.count == 0) continue;
-            uint256 value = _meterAtMidnight(day);
-            uint256 at = day * 1 days;
-            uint256 owed = _earnOwed(b.earn, at) + _payerOwed(b.lock, value, at);
-            _subEarn(earns, b.earn);
-            _sub(locks, b.lock);
-            for (uint256 i; i < STRIKES; ++i) {
-                Agg memory c = b.cap[strikeAt(i)];
-                if (c.notional == 0) continue;
-                owed += _payerOwed(c, value, at);
-                _sub(caps[strikeAt(i)], c);
-            }
-            b.end = uint128(value);
-            b.frozen = owed;
-            frozenTotal += owed;
+        if (to <= day) return;
+        Totals memory t = _stored();
+        while (day < to) {
+            uint256 owed = _endDay(t, ++day);
+            Bucket storage b = _buckets[day];
+            if (b.count != 0) (b.frozen, b.end) = (owed, t.careful.value);
         }
-        lastDay = today;
-        if (meter.at != block.timestamp) {
-            (, uint256 index) = oracle.current(address(asset));
-            meter = Meter(uint104(_meterAt(index, block.timestamp)), uint104(index), uint40(block.timestamp));
+        (lastDay, frozenTotal, endedReserved, meter, _careful) = (to, t.frozen, t.ended, t.meter, t.careful);
+        for (uint256 i; i < SORTS; ++i) {
+            if (_open[i].notional != t.sorts[i].notional) _open[i] = t.sorts[i];
         }
     }
 
     /// @notice Everything accrued to position holders so far: deposits with interest, unearned premiums, and floating
     ///         interest already due.
-    function liabilities() external view returns (uint256) {
-        return _liabilities();
+    function liabilities() public view returns (uint256) {
+        Totals memory t = _totals();
+        return t.frozen + _owedNow(t);
     }
 
-    function _liabilities() internal view returns (uint256 sum) {
-        uint256 value = _meterNow();
-        sum = frozenTotal + _earnOwed(earns, block.timestamp) + _payerOwed(locks, value, block.timestamp);
-        for (uint256 i; i < STRIKES; ++i) {
-            Agg memory c = caps[strikeAt(i)];
-            if (c.notional != 0) sum += _payerOwed(c, value, block.timestamp);
+    function _owedNow(Totals memory t) internal view returns (uint256) {
+        (, uint256 index) = oracle.current(address(asset));
+        return _owed(t.sorts, _meterAt(t.meter, index, block.timestamp), block.timestamp);
+    }
+
+    function _owed(Agg[SORTS] memory s, uint256 value, uint256 at) internal pure returns (uint256 sum) {
+        for (uint256 i; i < SORTS; ++i) {
+            Agg memory a = s[i];
+            uint256 fixed_ = (a.strikeRate * at).saturatingSub(a.strikeRateStart) / WAD;
+            if (i == 0) {
+                sum = a.notional + fixed_;
+            } else if (a.notional != 0) {
+                sum += a.premiumRateMat.saturatingSub(a.premiumRate * at) / WAD; // premiums not earned yet
+                sum += a.units.mulDiv(value, UNIT).saturatingSub(a.notional).saturatingSub(fixed_);
+            }
         }
-    }
-
-    function _earnOwed(EarnAgg memory a, uint256 at) internal pure returns (uint256) {
-        return a.principal + (a.rate * at).saturatingSub(a.rateStart) / WAD;
-    }
-
-    function _payerOwed(Agg memory a, uint256 value, uint256 at) internal pure returns (uint256) {
-        uint256 unearned = a.premiumRateMat.saturatingSub(a.premiumRate * at) / WAD;
-        uint256 floating = a.units.mulDiv(value, UNIT).saturatingSub(a.notional);
-        uint256 hurdle = (a.strikeRate * at).saturatingSub(a.strikeRateStart) / WAD;
-        return unearned + floating.saturatingSub(hurdle);
     }
 
     function _book(Position memory p, bool add) internal {
         Bucket storage b = _buckets[p.maturity / 1 days];
         uint256 whole = uint256(p.maxPayout) + p.fee;
+        uint256 t = p.maturity - p.start;
+        uint256 i;
+        Agg memory a;
+        a.notional = p.notional;
         if (p.kind == Kind.EARN) {
-            uint256 r = uint256(p.notional) * p.rate / YEAR + uint256(p.fee) * WAD / (p.maturity - p.start);
-            EarnAgg memory e = EarnAgg(p.notional, r, r * p.start);
-            if (add) {
-                _addEarn(earns, e);
-                _addEarn(b.earn, e);
-            } else {
-                _subEarn(earns, e);
-                _subEarn(b.earn, e);
-            }
+            a.strikeRate = uint256(p.notional) * p.rate / YEAR + uint256(p.fee) * WAD / t;
         } else {
-            uint256 r = uint256(p.paid) * WAD / (p.maturity - p.start);
-            uint256 k = uint256(p.notional) * p.strike / YEAR;
-            Agg memory a = Agg(r, r * p.maturity, uint256(p.notional).mulDiv(UNIT, p.startIndex), p.notional, k, k * p.start);
-            (Agg storage g, Agg storage h) = p.kind == Kind.LOCK ? (locks, b.lock) : (caps[p.strike], b.cap[p.strike]);
-            if (add) {
-                _add(g, a);
-                _add(h, a);
-            } else {
-                _sub(g, a);
-                _sub(h, a);
-            }
+            a.premiumRate = uint256(p.paid) * WAD / t;
+            a.premiumRateMat = a.premiumRate * p.maturity;
+            a.units = uint256(p.notional).mulDiv(UNIT, p.startIndex);
+            a.strikeRate = uint256(p.notional) * p.strike / YEAR;
+            i = 1;
+            if (p.kind == Kind.CAP) while (strikeAt(i++ - 1) != p.strike) {}
         }
+        a.strikeRateStart = a.strikeRate * p.start;
+        _open[i] = _mix(_open[i], a, add);
+        b.sorts[i] = _mix(b.sorts[i], a, add);
         if (add) {
             reserved += whole;
+            b.whole += whole;
             openNotional[p.kind] += p.notional;
             ++b.count;
         } else {
             reserved -= whole;
+            b.whole -= whole;
             openNotional[p.kind] -= p.notional;
             --b.count;
         }
     }
 
-    function _add(Agg storage g, Agg memory a) internal {
-        g.premiumRate += a.premiumRate;
-        g.premiumRateMat += a.premiumRateMat;
-        g.units += a.units;
-        g.notional += a.notional;
-        g.strikeRate += a.strikeRate;
-        g.strikeRateStart += a.strikeRateStart;
+    function _mix(Agg memory g, Agg memory a, bool add) internal pure returns (Agg memory) {
+        return Agg(
+            _sum(g.premiumRate, a.premiumRate, add),
+            _sum(g.premiumRateMat, a.premiumRateMat, add),
+            _sum(g.units, a.units, add),
+            _sum(g.notional, a.notional, add),
+            _sum(g.strikeRate, a.strikeRate, add),
+            _sum(g.strikeRateStart, a.strikeRateStart, add)
+        );
     }
 
-    function _sub(Agg storage g, Agg memory a) internal {
-        g.premiumRate -= a.premiumRate;
-        g.premiumRateMat -= a.premiumRateMat;
-        g.units -= a.units;
-        g.notional -= a.notional;
-        g.strikeRate -= a.strikeRate;
-        g.strikeRateStart -= a.strikeRateStart;
-    }
-
-    function _addEarn(EarnAgg storage g, EarnAgg memory a) internal {
-        g.principal += a.principal;
-        g.rate += a.rate;
-        g.rateStart += a.rateStart;
-    }
-
-    function _subEarn(EarnAgg storage g, EarnAgg memory a) internal {
-        g.principal -= a.principal;
-        g.rate -= a.rate;
-        g.rateStart -= a.rateStart;
+    function _sum(uint256 a, uint256 b, bool add) internal pure returns (uint256) {
+        return add ? a + b : a - b;
     }
 
     // ------------------------------------------------------------------ views
@@ -580,36 +635,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     function position(uint256 id) external view returns (Position memory) {
         _requireOwned(id);
         return _positions[id];
-    }
-
-    /// @notice A holder's positions from `from` on, for wallets and the site. Not for use on chain.
-    function positionsOf(address owner, uint256 from, uint256 to)
-        external
-        view
-        returns (uint256[] memory ids, Position[] memory list, uint256[] memory values)
-    {
-        if (to > nextId) to = nextId;
-        uint256 n;
-        for (uint256 i = from; i < to; ++i) {
-            if (_ownerOf(i) == owner) ++n;
-        }
-        ids = new uint256[](n);
-        list = new Position[](n);
-        values = new uint256[](n);
-        n = 0;
-        for (uint256 i = from; i < to; ++i) {
-            if (_ownerOf(i) != owner) continue;
-            ids[n] = i;
-            list[n] = _positions[i];
-            if (block.timestamp >= _positions[i].maturity) {
-                values[n] = settleValue(i);
-            } else {
-                try this.closeValue(i) returns (uint256 v) {
-                    values[n] = v;
-                } catch {}
-            }
-            ++n;
-        }
     }
 
     function tokenURI(uint256 id) public view override returns (string memory) {
@@ -650,7 +675,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         if (
             p.width < 0.02e18 || p.width > 0.2e18 || p.feeRate > 0.01e18 || p.feeShare > WAD || p.vol < 0.04e18 || p.vol > 0.3e18
                 || p.ceiling != ceiling || ceiling < 0.2e18 || ceiling > 0.5e18 || uint256(p.maxUtil) * 5 / 4 > vault.exitUtil() || p.maxEarn > 0.15e18
-                || p.minBorrow > 0.1e18
+                || p.minBorrow > 0.1e18 || Math.max(p.maxLock, Math.max(p.maxDeposit, p.maxCap)) / 4 > vault.depositCap()
         ) revert OutOfBounds();
         params = p;
         emit ParamsSet(p);

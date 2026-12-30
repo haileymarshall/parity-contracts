@@ -4,7 +4,9 @@ pragma solidity ^0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ParityBook} from "./ParityBook.sol";
+import {RateOracle} from "./RateOracle.sol";
 
 /// @notice Limit orders: name a rate, leave the money here, and the position opens when the rate gets there.
 ///         No owner and no fee. Whoever runs an order earns the tip its maker offered.
@@ -37,6 +39,7 @@ contract ParityOrders is ReentrancyGuardTransient {
     error Gone();
     error NotMaker();
     error Expired();
+    error RatePushed();
 
     constructor(ParityBook[] memory books) {
         for (uint256 i; i < books.length; ++i) {
@@ -74,6 +77,8 @@ contract ParityOrders is ReentrancyGuardTransient {
         Order memory o = _take(id);
         if (block.timestamp > o.expiry) revert Expired();
         IERC20 asset = o.book.asset();
+        o.book.roll();
+        _checkRate(o.book.oracle(), address(asset), o.kind);
         asset.forceApprove(address(o.book), o.escrow);
         ParityBook.Quote memory q;
         (positionId, q) = o.book.open(o.kind, o.term, o.notional, o.strike, o.limitRate, o.escrow, o.minPayout, o.maker);
@@ -81,6 +86,18 @@ contract ParityOrders is ReentrancyGuardTransient {
         if (q.cost < o.escrow) asset.safeTransfer(o.maker, o.escrow - q.cost);
         if (o.tip != 0) asset.safeTransfer(msg.sender, o.tip);
         emit Filled(id, o.maker, positionId, q.rate, q.cost);
+    }
+
+    /// @dev Whoever fills an order picks the moment, and Tydro's rate right now can be moved for the length of one transaction.
+    ///      So an order waits while that rate is over 5% worse for its maker than both averages.
+    function _checkRate(RateOracle oracle, address asset, ParityBook.Kind kind) internal view {
+        (uint256 supplyNow, uint256 borrowNow) = oracle.spot(asset);
+        (, uint256 supply, uint256 borrow) = oracle.average(asset);
+        if (oracle.anchorDays() != 0) {
+            (uint256 s, uint256 b) = oracle.anchor(asset);
+            (supply, borrow) = (Math.min(supply, s), Math.max(borrow, b));
+        }
+        if (kind == ParityBook.Kind.EARN ? supplyNow * 100 < supply * 95 : borrowNow * 95 > borrow * 100) revert RatePushed();
     }
 
     /// @notice Take the money back. The maker can at any time; anyone can return it to the maker once it has expired.

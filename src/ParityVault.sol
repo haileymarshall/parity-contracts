@@ -6,6 +6,7 @@ import {IERC20, IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extens
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {ITydroPool} from "./interfaces/ITydroPool.sol";
 
 interface IBook {
@@ -20,6 +21,7 @@ interface IBook {
 contract ParityVault is ERC20, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using Math for uint256;
+    using SafeCast for uint256;
 
     uint256 public constant WITHDRAW_DELAY = 1 days;
     /// @notice A withdrawal that is ready must be taken within this long, or asked for again. Otherwise people could ask
@@ -47,6 +49,15 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     struct Request {
         uint128 shares;
         uint40 readyAt;
+        uint128 old; // those of them that had been here for days when they asked
+    }
+
+    /// @dev Shares that came during period number `period`, and during the one before it. A period is `_span()` long, so shares
+    ///      stop being fresh after one to two of them.
+    struct Fresh {
+        uint32 period;
+        uint112 late;
+        uint112 early;
     }
 
     mapping(address => Request) public requests;
@@ -56,10 +67,9 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     uint256 internal _gain;
     uint256 internal _gainAt;
     uint256 internal _gainEnd;
-    // Fewest shares there were during period number `_period`, each `settleTime` long, and during the one before it.
-    uint256 internal _period;
-    uint256 internal _low;
-    uint256 internal _lowBefore;
+    mapping(address => Fresh) internal _freshOf;
+    Fresh internal _freshAll;
+    uint256 internal _oldWaiting; // sum of `old` over all requests
 
     event Deposit(address indexed sender, address indexed receiver, uint256 assets, uint256 shares);
     event WithdrawRequested(address indexed owner, uint256 shares, uint256 readyAt);
@@ -118,30 +128,57 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         return block.timestamp >= _gainEnd ? 0 : _gain * (_gainEnd - block.timestamp) / (_gainEnd - _gainAt);
     }
 
-    /// @notice Depositors' money that new positions can count on. `settled` has been here for days, and sets the price.
-    ///         `staying` is the part of it that would be left if everyone waiting to leave had gone, and sets the limit.
-    function backing() external view returns (uint256 settled, uint256 staying) {
-        (uint256 low, uint256 before) = _lows();
-        low = Math.min(low, before);
-        settled = convertToAssets(low);
-        staying = convertToAssets(Math.min(low, totalSupply() - balanceOf(address(this))));
+    /// @notice Depositors' money that new positions can count on, for their price and for the limit: it has been here for days
+    ///         and is not waiting to leave.
+    function backing() external view returns (uint256) {
+        if (settleTime == 0) return convertToAssets(totalSupply() - balanceOf(address(this))); // test networks only
+        return convertToAssets(_settled());
     }
 
-    function _lows() internal view returns (uint256 low, uint256 before) {
-        low = totalSupply();
-        if (settleTime == 0) return (low, low); // test networks only
-        uint256 period = block.timestamp / settleTime;
-        if (period == _period) return (_low, _lowBefore);
-        before = period == _period + 1 ? _low : low; // nothing has changed since an older period
+    /// @dev Shares that are neither fresh nor waiting to leave.
+    function _settled() internal view returns (uint256) {
+        Fresh memory f = _aged(_freshAll);
+        return totalSupply() - balanceOf(address(this)) - f.late - f.early;
+    }
+
+    function _span() internal view returns (uint256) {
+        return settleTime == 0 ? GAIN_PERIOD / 2 : settleTime;
+    }
+
+    function _aged(Fresh memory f) internal view returns (Fresh memory) {
+        uint32 period = uint32(block.timestamp / _span());
+        if (f.period == period) return f;
+        return Fresh(period, 0, f.period + 1 == period ? f.late : 0);
+    }
+
+    function _addFresh(address to, uint256 late, uint256 early) internal {
+        Fresh memory f = _aged(_freshOf[to]);
+        _freshOf[to] = Fresh(f.period, (f.late + late).toUint112(), (f.early + early).toUint112());
+    }
+
+    /// @dev Take shares from someone, the newest first.
+    function _takeFresh(address from, uint256 shares) internal returns (uint256 late, uint256 early) {
+        Fresh memory f = _aged(_freshOf[from]);
+        late = Math.min(shares, f.late);
+        early = Math.min(shares - late, f.early);
+        _freshOf[from] = Fresh(f.period, uint112(f.late - late), uint112(f.early - early));
     }
 
     function _update(address from, address to, uint256 value) internal override {
         // Shares sent here by mistake could never be taken out again. A request moves them without coming through here.
         if (to == address(this)) revert NotHere();
-        if (from != address(0) && to != address(0)) return super._update(from, to, value);
-        (uint256 low, uint256 before) = _lows();
+        if (to != address(0)) {
+            if (from == address(0) || from == address(this)) {
+                // New money, or money that was about to leave: it starts over.
+                _addFresh(to, value, 0);
+                Fresh memory f = _aged(_freshAll);
+                _freshAll = Fresh(f.period, (f.late + value).toUint112(), f.early);
+            } else if (value <= balanceOf(from)) {
+                (uint256 late, uint256 early) = _takeFresh(from, value);
+                _addFresh(to, late, early);
+            }
+        }
         super._update(from, to, value);
-        if (settleTime != 0) (_period, _low, _lowBefore) = (block.timestamp / settleTime, Math.min(low, totalSupply()), before);
     }
 
     function shareGain(uint256 amount) external onlyBook {
@@ -183,34 +220,53 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         emit Deposit(msg.sender, receiver, assets, shares);
     }
 
-    /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed.
+    /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed. New positions stop
+    ///         counting on them at once.
     function requestWithdraw(uint256 shares) external nonReentrant {
         if (shares == 0) revert ZeroAmount();
         super._update(msg.sender, address(this), shares);
+        (uint256 late, uint256 early) = _takeFresh(msg.sender, shares);
+        Fresh memory f = _aged(_freshAll);
+        _freshAll = Fresh(f.period, uint112(f.late - late), uint112(f.early - early));
+        uint256 old = shares - late - early;
+        _oldWaiting += old;
         Request storage r = requests[msg.sender];
         r.shares += uint128(shares);
+        r.old += uint128(old);
         r.readyAt = uint40(block.timestamp + WITHDRAW_DELAY);
         emit WithdrawRequested(msg.sender, shares, r.readyAt);
     }
 
+    /// @notice Stay after all. To new positions the shares are new money again.
     function cancelWithdraw() external nonReentrant {
         uint256 shares = requests[msg.sender].shares;
         if (shares == 0) revert ZeroAmount();
+        _oldWaiting -= requests[msg.sender].old;
         delete requests[msg.sender];
         _transfer(address(this), msg.sender, shares);
         emit WithdrawCancelled(msg.sender, shares);
     }
 
-    /// @notice Finish a withdrawal at today's share price. Take part of it if the rest backs open positions.
+    /// @notice Finish a withdrawal at today's share price. Take part of it if the rest backs open positions. Shares that had
+    ///         been here for days also take their part of gains still to be shared out. Newer ones leave theirs to the others, or
+    ///         a visit of a day could collect it.
     function claimWithdraw(uint256 shares, uint256 minAssets) external nonReentrant returns (uint256 assets) {
         Request storage r = requests[msg.sender];
         if (shares == 0 || shares > r.shares) revert ZeroAmount();
         if (block.timestamp < r.readyAt) revert NotReadyYet();
         if (block.timestamp > r.readyAt + CLAIM_WINDOW) revert TooLate();
         book.roll();
-        // Nobody is left to share gains with, so the last to leave takes them.
-        if (shares == totalSupply()) _gain = 0;
+        uint256 old = Math.min(shares, r.old);
+        r.old -= uint128(old);
+        _oldWaiting -= old;
         assets = convertToAssets(shares);
+        uint256 pending = pendingGain();
+        if (pending != 0) {
+            // When only new money is left there is nobody with an older claim.
+            uint256 gain = pending.mulDiv(_settled() + _oldWaiting == 0 ? shares : old, totalSupply());
+            (_gain, _gainAt) = (pending - gain, block.timestamp);
+            assets += gain;
+        }
         if (assets < minAssets) revert Slippage();
         if (assets > maxWithdrawable()) revert FundsReserved();
         r.shares -= uint128(shares);

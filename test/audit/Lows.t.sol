@@ -161,10 +161,12 @@ contract AuditLowsTest is Base {
                 break;
             }
         }
-        assertEq(calls, 7);
-        uint256 before = gasleft();
-        book.roll();
-        assertLt(before - gasleft(), 14_000_000);
+        assertEq(calls, 14);
+        while (book.lastDay() < block.timestamp / 1 days) {
+            uint256 before = gasleft();
+            book.rollTo(book.lastDay() + 400);
+            assertLt(before - gasleft(), 8_000_000);
+        }
         for (uint256 d = q.maturity / 1 days; d <= block.timestamp / 1 days; d += 50) {
             (, uint128 x) = oracle.midnight(address(usd), d);
             assertGt(x, 0);
@@ -192,6 +194,7 @@ contract AuditLowsTest is Base {
         // Raising the limit for new positions past the exit limit would lock depositors in.
         p = defaults();
         p.maxUtil = 0.4e18;
+        (p.maxLock, p.maxDeposit, p.maxCap) = (1e12, 1e12, 1e12);
         ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.aToken(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
         p.maxUtil = 0.51e18;
         vm.prank(gov);

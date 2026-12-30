@@ -73,6 +73,7 @@ contract DeployMainnet is Script {
         vm.serializeAddress(j, "tydro", address(oracle.pool()));
         vm.serializeAddress(j, "oracle", address(oracle));
         vm.serializeAddress(j, "orders", address(orders));
+        vm.serializeAddress(j, "renderer", address(book.renderer()));
         vm.writeJson(vm.serializeString(j, "markets", list), "./deployments/ink.json");
     }
 

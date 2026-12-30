@@ -6,9 +6,47 @@ import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {ParityBook, IRenderer} from "./ParityBook.sol";
 
-/// @notice Draws a position as an on-chain image. Holds nothing and decides nothing.
+/// @notice Draws a position as an on-chain image, and lists what someone holds. Holds nothing and decides nothing.
 contract PositionRenderer is IRenderer {
     using Strings for uint256;
+
+    /// @notice Someone's positions in a book, among numbers `from` to `to`, with what each pays now. For wallets and the site.
+    function positionsOf(ParityBook book, address owner, uint256 from, uint256 to)
+        external
+        view
+        returns (uint256[] memory ids, ParityBook.Position[] memory list, uint256[] memory values)
+    {
+        to = to > book.nextId() ? book.nextId() : to;
+        uint256 n;
+        for (uint256 i = from; i < to; ++i) {
+            if (_owns(book, owner, i)) ++n;
+        }
+        ids = new uint256[](n);
+        list = new ParityBook.Position[](n);
+        values = new uint256[](n);
+        n = 0;
+        for (uint256 i = from; i < to; ++i) {
+            if (!_owns(book, owner, i)) continue;
+            ids[n] = i;
+            list[n] = book.position(i);
+            if (block.timestamp >= list[n].maturity) {
+                values[n] = book.settleValue(i);
+            } else {
+                try book.closeValue(i) returns (uint256 v) {
+                    values[n] = v;
+                } catch {}
+            }
+            ++n;
+        }
+    }
+
+    function _owns(ParityBook book, address owner, uint256 id) private view returns (bool) {
+        try book.ownerOf(id) returns (address a) {
+            return a == owner;
+        } catch {
+            return false;
+        }
+    }
 
     function tokenURI(ParityBook book, uint256 id) external view returns (string memory) {
         ParityBook.Position memory p = book.position(id);

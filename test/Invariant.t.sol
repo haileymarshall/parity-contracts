@@ -14,7 +14,7 @@ contract InvariantTest is Base {
         deployLocal();
         lpDeposit(2_000_000e6);
         targetContract(address(this));
-        bytes4[] memory s = new bytes4[](7);
+        bytes4[] memory s = new bytes4[](8);
         s[0] = this.doOpen.selector;
         s[1] = this.doClose.selector;
         s[2] = this.doSettle.selector;
@@ -22,6 +22,7 @@ contract InvariantTest is Base {
         s[4] = this.doDeposit.selector;
         s[5] = this.doRequest.selector;
         s[6] = this.doClaim.selector;
+        s[7] = this.doStay.selector;
         targetSelector(FuzzSelector(address(this), s));
     }
 
@@ -77,8 +78,16 @@ contract InvariantTest is Base {
         vault.requestWithdraw(bound(s, 1, have));
     }
 
+    function doStay(uint256 s) public {
+        (uint128 have,,) = vault.requests(bob);
+        vm.startPrank(bob);
+        if (s % 2 == 0 && have != 0) vault.cancelWithdraw();
+        else vault.transfer(lp, bound(s, 0, vault.balanceOf(bob)));
+        vm.stopPrank();
+    }
+
     function doClaim(uint256 s) public {
-        (uint128 have, uint40 at) = vault.requests(bob);
+        (uint128 have, uint40 at,) = vault.requests(bob);
         if (have == 0 || at > block.timestamp) return;
         vm.prank(bob);
         try vault.claimWithdraw(bound(s, 1, have), 0) {} catch {}
@@ -92,6 +101,11 @@ contract InvariantTest is Base {
     /// The money for the largest possible payout of every open position is always there.
     function invariant_everyPayoutIsCovered() public view {
         assertGe(vault.grossAssets() + 200, book.reserved());
+    }
+
+    /// What new positions count on is never more than what depositors own, and never gets stuck.
+    function invariant_backingIsReal() public view {
+        assertLe(vault.backing(), vault.totalAssets());
     }
 
     /// reserved is exactly what the open positions add up to.

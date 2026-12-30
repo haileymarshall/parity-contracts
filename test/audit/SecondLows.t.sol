@@ -82,15 +82,20 @@ contract AuditSecondLowsTest is Base {
         assertApproxEqAbs(quiet, busy, 5e6);
     }
 
-    function test_8_askingToLeaveNeverRaisesAPrice() public {
+    /// Money that asked to leave no longer lowers a price, and changing one's mind does not bring it back at once.
+    function test_8_waitingMoneyDoesNotCount() public {
         lpDeposit(1_000_000e6);
-        ParityBook.Quote memory a = book.quote(LOCK, 30 days, 100_000e6, 0);
+        ParityBook.Quote memory a = book.quote(LOCK, 30 days, 10_000e6, 0);
         vm.startPrank(lp);
         vault.requestWithdraw(vault.balanceOf(lp) * 9 / 10);
-        vm.stopPrank();
-        ParityBook.Quote memory b = book.quote(LOCK, 30 days, 100_000e6, 0);
-        assertEq(b.cost, a.cost);
+        ParityBook.Quote memory b = book.quote(LOCK, 30 days, 10_000e6, 0);
+        assertGt(b.cost, a.cost);
         assertGt(b.utilization, a.utilization * 9);
+        vault.cancelWithdraw();
+        vm.stopPrank();
+        assertApproxEqAbs(book.quote(LOCK, 30 days, 10_000e6, 0).cost, b.cost, 1);
+        settleMoney();
+        assertApproxEqRel(vault.backing(), 1_000_000e6, 0.01e18);
     }
 
     function test_9_aMarketNobodyCanLeaveIsRefused() public {
@@ -138,6 +143,7 @@ contract AuditSecondLowsTest is Base {
     function test_13_theExitLimitKeepsItsMargin() public {
         ParityBook.Params memory p = defaults();
         p.maxUtil = 0.4e18;
+        (p.maxLock, p.maxDeposit, p.maxCap) = (1e12, 1e12, 1e12);
         ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.aToken(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
         vm.startPrank(gov);
         p.maxUtil = 0.401e18;
@@ -195,20 +201,21 @@ contract AuditSecondLowsTest is Base {
         vm.prank(bob);
         uint256 mine = vault.deposit(400_000e6, bob, 0);
         skip(wait);
-        (uint256 settled, uint256 staying) = vault.backing();
-        assertEq(settled, staying);
-        if (wait < 3.5 days) assertLt(settled, 101_000e6);
-        if (wait >= 7 days) assertGt(settled, 499_000e6);
+        uint256 counts = vault.backing();
+        if (wait < 3.5 days) assertLt(counts, 101_000e6);
+        if (wait >= 7 days) assertGt(counts, 499_000e6);
         vm.startPrank(bob);
         vault.requestWithdraw(mine);
-        (uint256 after_, uint256 left) = vault.backing();
-        assertEq(after_, settled);
-        assertLt(left, 101_000e6);
+        counts = vault.backing();
+        assertLt(counts, 101_000e6);
+        assertGe(counts, 100_000e6); // the others' money is not touched by his coming and going
         skip(1 days);
         vault.claimWithdraw(mine, 0);
         vault.deposit(400_000e6, bob, 0);
-        (settled,) = vault.backing();
-        assertLt(settled, 101_000e6);
+        vm.stopPrank();
+        counts = vault.backing();
+        assertLt(counts, 101_000e6);
+        assertGe(counts, 100_000e6);
     }
 
     /// What is owed on all locks together is exactly what is owed on each, never above its own ceiling, whatever rates do
@@ -232,7 +239,7 @@ contract AuditSecondLowsTest is Base {
     }
 
     function _check() internal {
-        (uint104 value,,) = book.meter();
+        uint256 value = book.meterNow();
         uint256 sum = book.frozenTotal();
         for (uint256 i; i < _open.length; ++i) {
             uint256 id = _open[i];

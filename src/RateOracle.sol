@@ -30,12 +30,15 @@ contract RateOracle {
     /// @notice A midnight first recorded later than this after the fact is fixed cautiously: see `_at`.
     uint256 public constant LATE = 6 hours;
     /// @notice `poke` handles at most about this many missed days in one call; `catchUp` works through more.
-    uint256 public constant MAX_DAYS = 200;
+    uint256 public constant MAX_DAYS = 100;
 
     mapping(address asset => Observation[SLOTS]) internal _ring;
     mapping(address asset => uint256) public count;
     /// @notice Indexes at 00:00 UTC of a day number, fixed for ever once written. Every position settles on these.
     mapping(address asset => mapping(uint256 day => Indexes)) public midnight;
+    /// @dev Only for midnights that were fixed cautiously: where the straight line put the borrow index. A step to a later day
+    ///      starts from here, so being careful about one day takes nothing from the days after it.
+    mapping(address asset => mapping(uint256 day => uint256)) internal _line;
 
     event Observed(address indexed asset, uint256 supplyIndex, uint256 borrowIndex);
 
@@ -59,7 +62,7 @@ contract RateOracle {
             if (day > today && block.timestamp < last.time + window / SPACING_DIVISOR) return (supplyIndex, borrowIndex);
             uint256 before = _growth(asset, n);
             for (; day <= today; ++day) {
-                midnight[asset][day] = _at(last, before, day, supplyIndex, borrowIndex);
+                _record(asset, last, before, day, supplyIndex, borrowIndex);
             }
         }
         _ring[asset][n % SLOTS] = Observation(uint40(block.timestamp), uint104(supplyIndex), uint104(borrowIndex));
@@ -80,28 +83,41 @@ contract RateOracle {
         uint256 before = _growth(asset, n);
         Indexes memory x;
         for (; day <= to; ++day) {
-            x = _at(last, before, day, s, b);
-            midnight[asset][day] = x;
+            x = _record(asset, last, before, day, s, b);
         }
         _ring[asset][n % SLOTS] = Observation(uint40(to * 1 days), uint104(x.supply), uint104(x.borrow));
         count[asset] = n + 1;
         emit Observed(asset, x.supply, x.borrow);
     }
 
+    function _record(address asset, Observation memory last, uint256 before, uint256 day, uint256 s, uint256 b)
+        internal
+        returns (Indexes memory x)
+    {
+        uint256 line;
+        (x, line) = _at(last, before, day, s, b);
+        midnight[asset][day] = x;
+        if (line != x.borrow) _line[asset][day] = line;
+    }
+
     /// @dev Indexes at a midnight between the last reading and now: on a straight line between the two. When that
     ///      midnight is long past, the line also carries interest charged after it, and a holder could wait to see whether
     ///      that helps them. So the borrow index then grows no faster than it did before the silence. Anyone can avoid this by
     ///      recording a midnight within `LATE`.
-    function _at(Observation memory last, uint256 before, uint256 day, uint256 s, uint256 b) internal view returns (Indexes memory x) {
+    function _at(Observation memory last, uint256 before, uint256 day, uint256 s, uint256 b)
+        internal
+        view
+        returns (Indexes memory x, uint256 line)
+    {
         uint256 dt = day * 1 days - last.time;
         uint256 span = block.timestamp - last.time;
         x.supply = uint128(last.supplyIndex + (s - last.supplyIndex) * dt / span);
-        uint256 line = last.borrowIndex + (b - last.borrowIndex) * dt / span;
+        line = last.borrowIndex + (b - last.borrowIndex) * dt / span;
+        x.borrow = uint128(line);
         if (span - dt > LATE) {
             uint256 cautious = last.borrowIndex + before * dt / RateMath.WAD;
-            if (cautious < line) line = cautious;
+            if (cautious < line) x.borrow = uint128(cautious);
         }
-        x.borrow = uint128(line);
     }
 
     /// @dev How fast the borrow index grew before reading number `n`, over at least `window`, so that one high or low hour
@@ -116,16 +132,27 @@ contract RateOracle {
     }
 
     /// @notice Borrow index at 00:00 UTC of a day that has begun. If nobody has recorded that day yet, this is exactly
-    ///         what `poke` would record now, so previews always match payouts.
-    function borrowIndexAt(address asset, uint256 day) external view returns (uint256) {
-        uint256 fixed_ = midnight[asset][day].borrow;
-        if (fixed_ != 0) return fixed_;
+    ///         what recording it now would write.
+    /// @return fixed_ What positions that end then settle on.
+    /// @return line   Where to go on counting from for later days: the same, or higher when `fixed_` was set cautiously.
+    function borrowIndexAt(address asset, uint256 day) external view returns (uint256 fixed_, uint256 line) {
+        Indexes memory x;
+        (x, line) = _indexesAt(asset, day);
+        return (x.borrow, line);
+    }
+
+    function _indexesAt(address asset, uint256 day) internal view returns (Indexes memory x, uint256 line) {
+        x = midnight[asset][day];
+        if (x.borrow != 0) {
+            line = _line[asset][day];
+            return (x, line == 0 ? x.borrow : line);
+        }
         uint256 n = count[asset];
         if (n == 0 || day > block.timestamp / 1 days) revert NotReady();
         Observation memory last = _ring[asset][(n - 1) % SLOTS];
         if (day * 1 days <= last.time) revert NotReady();
         (uint256 s, uint256 b) = current(asset);
-        return _at(last, _growth(asset, n), day, s, b).borrow;
+        return _at(last, _growth(asset, n), day, s, b);
     }
 
     function current(address asset) public view returns (uint256 supplyIndex, uint256 borrowIndex) {
@@ -159,8 +186,7 @@ contract RateOracle {
     /// @notice Averages since midnight `anchorDays` ago. Slow to move, so a push that lasts hours barely shows here.
     function anchor(address asset) public view returns (uint256 supplyRate, uint256 borrowRate) {
         uint256 day = block.timestamp / 1 days - anchorDays;
-        Indexes memory o = midnight[asset][day];
-        if (o.borrow == 0) revert NotReady();
+        (Indexes memory o,) = _indexesAt(asset, day);
         uint256 age = block.timestamp - day * 1 days;
         (uint256 s, uint256 b) = current(asset);
         supplyRate = (s - o.supply) * RateMath.WAD / o.supply * RateMath.YEAR / age;

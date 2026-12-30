@@ -9,9 +9,9 @@ can cost. Not deployed on mainnet yet.
 | `ParityBook` | One per market. Prices, opens, closes and settles positions (ERC-721), and counts what is owed |
 | `ParityVault` | One per market. Holds all the money and supplies it to Tydro. Its depositors take the other side of every position |
 | `ParityOrders` | Limit orders with money in escrow. No owner |
-| `ParityTimelock` | Owns the settings. A change waits 48 hours, and that wait can never be shortened |
+| `ParityTimelock` | Owns the settings. A change waits 48 hours, which can never be shortened, and is void three days later |
 | `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
-| `PositionRenderer` | On-chain image for a position |
+| `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
 | `testnet/` | Stand-in for Tydro and free test tokens. Never deployed on mainnet |
 
 ## How a position works
@@ -22,10 +22,14 @@ can cost. Not deployed on mainnet yet.
 
 Everything is paid in full at the start. The vault sets aside the largest possible payout. Positions end at a 00:00 UTC and
 settle on that midnight's index, whoever settles and however late. Growth of the index above a fixed yearly rate, `ceiling`
-(20% on mainnet), does not count, so what a position is owed never passes what was set aside for it.
+(20% on mainnet), does not count, so what a position is owed never passes what was set aside for it. The limit is applied day by
+day, from one recorded midnight to the next, so nobody can change a payout by choosing when to call something.
 
 If nobody records a midnight within six hours of it, its index is set cautiously: never above what the rate before the silence
-would have given. Recording it is one call to `poke`.
+would have given. Recording it is one call to `poke`. For positions that go on, days nobody recorded count as if the rate had been
+the same on each of them.
+
+After months without a call, bring the oracle up to date with `catchUp` and the book with `rollTo`, in as many parts as needed.
 
 ## What must always hold
 
@@ -38,8 +42,9 @@ would have given. Recording it is one call to `poke`.
 5. Opening and closing at once never makes money. Closing early never pays for a rise in rates that has not accrued.
 6. The governor (a 48 hour timelock) cannot take money out, only change prices for new positions inside hard limits, the
    guardian and the fee sink.
-7. Positions are priced only on money that has been in the vault for several days (3.5 to 7 on mainnet). A visit of a day or two
-   changes no price, and neither does asking to leave and changing one's mind.
+7. Positions are priced and limited only on money that has been in the vault for several days (3.5 to 7 on mainnet) and is not
+   waiting to leave. A visit of a day or two never makes a position cheaper or possible.
+8. Whoever leaves with money that has been here for days takes their exact part of gains still being shared out.
 
 ## Known and accepted
 
@@ -58,6 +63,14 @@ would have given. Recording it is one call to `poke`.
 - **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
   carry every loss up to the second they claim, losses build up slowly, and money that is waiting does not count when new
   positions are priced or limited.
+- **Asking to leave can raise the price of new positions**, and staying after all does not undo that for some days. Buyers are
+  protected by the limits they set, depositors who stay by the higher price.
+- **An order waits while Tydro's rate is over 5% worse for its maker than its averages**, so that whoever fills it cannot push it.
+  Within that, it fills at any rate its maker said they would accept.
+- **An ended position that nobody settled keeps its largest payout out of reach** of withdrawals, though it no longer counts as risk.
+  Anyone can settle it.
+- **The governor can point fees somewhere else**, those of open fixed deposits included, and set sizes up to four times the vault's
+  cap. A guardian can pause again right after a pause is lifted, until the governor replaces them.
 - **A newcomer's shares are worth slightly less than they paid for up to a week** when a gain from an early close is still
   being shared out. They get it back as that gain arrives.
 - **A pause needs 48 hours to lift**, because only the governor can. Closing, settling and withdrawing go on meanwhile.
