@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import {ITydroPool} from "./interfaces/ITydroPool.sol";
+import {RateMath} from "./libraries/RateMath.sol";
+
+/// @notice Reads Tydro's own interest indexes and turns them into rates. No owner, no keeper key, no price feed.
+/// @dev The floating rate Parity settles against is the growth of these indexes, nothing else.
+contract RateOracle {
+    struct Observation {
+        uint40 time;
+        uint104 supplyIndex;
+        uint104 borrowIndex;
+    }
+
+    struct Indexes {
+        uint128 supply;
+        uint128 borrow;
+    }
+
+    uint256 internal constant SLOTS = 128;
+    uint256 public constant SPACING_DIVISOR = 24;
+
+    ITydroPool public immutable pool;
+    /// @notice Length of the time-averaged rate.
+    uint256 public immutable window;
+    /// @notice How many days the slow average reaches back. Nothing opens until that much history exists. Zero turns it
+    ///         off, for test networks only.
+    uint256 public immutable anchorDays;
+    /// @notice An average that would have to reach further back than this is not used.
+    uint256 public constant maxLookback = 7 days;
+
+    mapping(address asset => Observation[SLOTS]) internal _ring;
+    mapping(address asset => uint256) public count;
+    /// @notice Indexes at 00:00 UTC of a day number, fixed for ever once written. Every position settles on these.
+    mapping(address asset => mapping(uint256 day => Indexes)) public midnight;
+
+    event Observed(address indexed asset, uint256 supplyIndex, uint256 borrowIndex);
+
+    error NotReady();
+
+    constructor(ITydroPool pool_, uint256 window_, uint256 anchorDays_) {
+        pool = pool_;
+        window = window_;
+        anchorDays = anchorDays_;
+    }
+
+    /// @notice Record the indexes. Anyone may call; it only writes when enough time has passed or a day has ended.
+    function poke(address asset) public returns (uint256 supplyIndex, uint256 borrowIndex) {
+        (supplyIndex, borrowIndex) = current(asset);
+        uint256 n = count[asset];
+        if (n != 0) {
+            Observation memory last = _ring[asset][(n - 1) % SLOTS];
+            if (last.time == block.timestamp) return (supplyIndex, borrowIndex);
+            uint256 today = block.timestamp / 1 days;
+            uint256 day = last.time / 1 days + 1;
+            if (day > today && block.timestamp < last.time + window / SPACING_DIVISOR) return (supplyIndex, borrowIndex);
+            uint256 span = block.timestamp - last.time;
+            for (; day <= today; ++day) {
+                uint256 dt = day * 1 days - last.time;
+                midnight[asset][day] = Indexes(
+                    uint128(last.supplyIndex + (supplyIndex - last.supplyIndex) * dt / span),
+                    uint128(last.borrowIndex + (borrowIndex - last.borrowIndex) * dt / span)
+                );
+            }
+        }
+        _ring[asset][n % SLOTS] = Observation(uint40(block.timestamp), uint104(supplyIndex), uint104(borrowIndex));
+        count[asset] = n + 1;
+        emit Observed(asset, supplyIndex, borrowIndex);
+    }
+
+    /// @notice Borrow index at 00:00 UTC of a day that has begun. If nobody has recorded that day yet, this is exactly
+    ///         what `poke` would record now, so previews always match payouts.
+    function borrowIndexAt(address asset, uint256 day) external view returns (uint256) {
+        uint256 fixed_ = midnight[asset][day].borrow;
+        if (fixed_ != 0) return fixed_;
+        uint256 n = count[asset];
+        if (n == 0 || day > block.timestamp / 1 days) revert NotReady();
+        Observation memory last = _ring[asset][(n - 1) % SLOTS];
+        uint256 at = day * 1 days;
+        if (at <= last.time) revert NotReady();
+        (, uint256 borrowIndex) = current(asset);
+        return last.borrowIndex + (borrowIndex - last.borrowIndex) * (at - last.time) / (block.timestamp - last.time);
+    }
+
+    function current(address asset) public view returns (uint256 supplyIndex, uint256 borrowIndex) {
+        supplyIndex = pool.getReserveNormalizedIncome(asset);
+        borrowIndex = pool.getReserveNormalizedVariableDebt(asset);
+    }
+
+    /// @notice Time-averaged yearly rates over at least `window`.
+    function average(address asset) public view returns (bool ready, uint256 supplyRate, uint256 borrowRate) {
+        uint256 n = count[asset];
+        uint256 oldest = n > SLOTS ? n - SLOTS : 0;
+        (uint256 s, uint256 b) = current(asset);
+        for (uint256 i = n; i > oldest; --i) {
+            Observation memory o = _ring[asset][(i - 1) % SLOTS];
+            uint256 age = block.timestamp - o.time;
+            if (age < window) continue;
+            if (age > maxLookback) return (false, 0, 0);
+            supplyRate = (s - o.supplyIndex) * RateMath.WAD / o.supplyIndex * RateMath.YEAR / age;
+            borrowRate = (b - o.borrowIndex) * RateMath.WAD / o.borrowIndex * RateMath.YEAR / age;
+            return (true, supplyRate, borrowRate);
+        }
+    }
+
+    /// @notice Tydro's rates right now.
+    function spot(address asset) public view returns (uint256 supplyRate, uint256 borrowRate) {
+        ITydroPool.ReserveData memory r = pool.getReserveData(asset);
+        supplyRate = r.currentLiquidityRate / 1e9;
+        borrowRate = r.currentVariableBorrowRate / 1e9;
+    }
+
+    /// @notice Averages since midnight `anchorDays` ago. Slow to move, so a push that lasts hours barely shows here.
+    function anchor(address asset) public view returns (uint256 supplyRate, uint256 borrowRate) {
+        uint256 day = block.timestamp / 1 days - anchorDays;
+        Indexes memory o = midnight[asset][day];
+        if (o.borrow == 0) revert NotReady();
+        uint256 age = block.timestamp - day * 1 days;
+        (uint256 s, uint256 b) = current(asset);
+        supplyRate = (s - o.supply) * RateMath.WAD / o.supply * RateMath.YEAR / age;
+        borrowRate = (b - o.borrow) * RateMath.WAD / o.borrow * RateMath.YEAR / age;
+    }
+
+    /// @notice Low and high of three readings: the rate now, its average over `window`, and its average over the last
+    ///         `anchorDays`. The book takes the side that protects depositors. Someone who holds a thin market at an extreme for
+    ///         long enough can still move all three, which is why the book also limits rates and total size.
+    function band(address asset)
+        external
+        view
+        returns (uint256 supplyLow, uint256 supplyHigh, uint256 borrowLow, uint256 borrowHigh)
+    {
+        (bool ready, uint256 sa, uint256 ba) = average(asset);
+        if (!ready) revert NotReady();
+        (uint256 ss, uint256 bs) = spot(asset);
+        (supplyLow, supplyHigh) = sa < ss ? (sa, ss) : (ss, sa);
+        (borrowLow, borrowHigh) = ba < bs ? (ba, bs) : (bs, ba);
+        if (anchorDays != 0) {
+            (sa, ba) = anchor(asset);
+            if (sa < supplyLow) supplyLow = sa;
+            if (sa > supplyHigh) supplyHigh = sa;
+            if (ba < borrowLow) borrowLow = ba;
+            if (ba > borrowHigh) borrowHigh = ba;
+        }
+    }
+
+    function lastObservation(address asset) external view returns (Observation memory o) {
+        uint256 n = count[asset];
+        if (n != 0) o = _ring[asset][(n - 1) % SLOTS];
+    }
+}

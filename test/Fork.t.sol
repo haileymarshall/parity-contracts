@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import {Test, console} from "forge-std/Test.sol";
+import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {DeployMainnet, Ink} from "../script/DeployMainnet.s.sol";
+import {ParityOrders} from "../src/ParityOrders.sol";
+import {RateOracle} from "../src/RateOracle.sol";
+import {ParityBook, IRenderer} from "../src/ParityBook.sol";
+import {ParityVault} from "../src/ParityVault.sol";
+import {PositionRenderer} from "../src/PositionRenderer.sol";
+import {ITydroPool} from "../src/interfaces/ITydroPool.sol";
+
+/// @dev Runs against the real Tydro on Ink mainnet: INK_RPC=... forge test --mc ForkTest
+contract ForkTest is Test {
+    ITydroPool constant TYDRO = ITydroPool(0x2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA);
+
+    function setUp() public {
+        string memory rpc = vm.envOr("INK_RPC", string(""));
+        if (bytes(rpc).length == 0) vm.skip(true);
+        vm.createSelectFork(rpc);
+    }
+
+    function test_usdt0() public {
+        _run(0x0200C29006150606B650577BBE7B6248F58470c1);
+    }
+
+    function test_usdg() public {
+        _run(0xe343167631d89B6Ffc58B88d6b7fB0228795491D);
+    }
+
+    function test_usdc() public {
+        _run(0x2D270e6886d130D724215A266106e6832161EAEd);
+    }
+
+    function _run(address asset) internal {
+        address aToken = TYDRO.getReserveData(asset).aTokenAddress;
+        RateOracle oracle = new RateOracle(TYDRO, 6 hours, 7);
+        ParityBook.Params memory p = ParityBook.Params(0.03e18, 0.002e18, 0.5e18, 0.04e18, 0.2e18, 0.8e18, 0.08e18, 0.02e18, 1_000_000e6, 1_000_000e6, 1_000_000e6);
+        ParityBook book = new ParityBook(IERC20Metadata(asset), IERC20(aToken), oracle, 1_000_000e6, address(1), address(2), address(3), IRenderer(new PositionRenderer()), p);
+        ParityVault vault = book.vault();
+        vm.prank(aToken);
+        IERC20(asset).transfer(address(this), 60_000e6);
+        IERC20(asset).approve(address(book), type(uint256).max);
+        IERC20(asset).approve(address(vault), type(uint256).max);
+        oracle.poke(asset);
+        vm.expectRevert(RateOracle.NotReady.selector);
+        oracle.band(asset);
+        for (uint256 i; i < 8 * 4; ++i) {
+            skip(6 hours);
+            oracle.poke(asset);
+        }
+        skip(1 hours);
+        vault.deposit(30_000e6, address(this), 0);
+        assertApproxEqAbs(vault.grossAssets(), 30_000e6, 3);
+        bool full = IERC20(asset).balanceOf(address(vault)) != 0;
+        console.log(full ? "Tydro is at its deposit limit" : "Tydro is taking deposits");
+        (uint256 a, ParityBook.Quote memory q) = book.open(ParityBook.Kind.LOCK, 30 days, 100_000e6, 0, 1e18, type(uint256).max, 0, address(5));
+        console.log("30d lock, bp a year:", q.rate / 1e14);
+        uint256 e = type(uint256).max;
+        try book.open(ParityBook.Kind.EARN, 30 days, 5_000e6, 0, 0, type(uint256).max, 0, address(5)) returns (uint256 id, ParityBook.Quote memory qe) {
+            e = id;
+            assertFalse(full);
+            console.log("30d earn, bp a year:", qe.rate / 1e14);
+        } catch {
+            assertTrue(full);
+            console.log("earn refused, as it should be");
+        }
+        (, uint256 i0) = oracle.current(asset);
+        vm.warp(q.maturity);
+        (, uint256 i1) = oracle.current(asset);
+        assertApproxEqAbs(book.settle(a), 100_000e6 * (i1 - i0) / i0, 2);
+        if (e != type(uint256).max) book.settle(e);
+        uint256 shares = vault.balanceOf(address(this));
+        vault.requestWithdraw(shares);
+        skip(1 days);
+        uint256 out = vault.claimWithdraw(shares, 0);
+        assertGt(out, 29_000e6);
+        assertLe(vault.grossAssets(), 5);
+    }
+
+    /// The mainnet script itself, with the settings it will launch with.
+    function test_mainnetLaunch() public {
+        DeployMainnet d = new DeployMainnet();
+        RateOracle oracle = new RateOracle(TYDRO, 24 hours, 7);
+        vm.expectRevert(RateOracle.NotReady.selector);
+        d.deploy(oracle, address(1), address(2), address(3));
+        for (uint256 i; i < 9; ++i) {
+            oracle.poke(Ink.USDC);
+            skip(1 days);
+        }
+        (ParityBook book, ParityOrders orders,, TimelockController lock) = d.deploy(oracle, address(1), address(2), address(3));
+        assertEq(book.governor(), address(lock));
+        assertEq(lock.getMinDelay(), 48 hours);
+        assertTrue(orders.isBook(address(book)));
+        ParityVault vault = book.vault();
+        vm.prank(TYDRO.getReserveData(Ink.USDC).aTokenAddress);
+        IERC20(Ink.USDC).transfer(address(this), 60_000e6);
+        IERC20(Ink.USDC).approve(address(book), type(uint256).max);
+        IERC20(Ink.USDC).approve(address(vault), type(uint256).max);
+        vault.deposit(20_000e6, address(this), 0);
+        for (uint256 k; k < 3; ++k) {
+            ParityBook.Kind kind = ParityBook.Kind(k);
+            (uint256 id, ParityBook.Quote memory q) =
+                book.open(kind, 30 days, 5_000e6, k == 2 ? 0.08e18 : 0, k == 1 ? 0 : 1e18, type(uint256).max, 0, address(5));
+            console.log(k == 0 ? "5,000 lock, bp a year:" : k == 1 ? "5,000 earn, bp a year:" : "5,000 cap at 8%, bp a year:", q.rate / 1e14);
+            assertLe(book.closeValue(id), k == 1 ? 5_000e6 : q.cost);
+        }
+        skip(40 days);
+        oracle.poke(Ink.USDC);
+        for (uint256 id = 1; id < 4; ++id) {
+            book.settle(id);
+        }
+        assertEq(book.reserved(), 0);
+        assertGt(vault.convertToAssets(vault.balanceOf(address(this))), 20_000e6);
+    }
+}
