@@ -1,7 +1,8 @@
 # Parity contracts
 
 Fixed rates for Tydro (an Aave v3.x market) on Ink. Fix what a loan costs, fix what a deposit earns, or cap what a loan
-can cost. Not deployed on mainnet yet.
+can cost. Live on Ink mainnet since 31 December 2026; positions open from
+8 January 2027.
 
 | Contract | Job |
 | :-- | :-- |
@@ -13,6 +14,21 @@ can cost. Not deployed on mainnet yet.
 | `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
 | `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
 | `testnet/` | Stand-in for Tydro and free test tokens. Never deployed on mainnet |
+
+## Addresses on Ink (chain 57073)
+
+| Contract | Address |
+| :-- | :-- |
+| `RateOracle` | `0xb5F86d102AED77695F75c75Ae9130bB378C9c24c` |
+| `ParityBook` (USDC) | `0x11376B6B55f87753dA193ed61A3FaF596bA96a2d` |
+| `ParityVault` (USDC) | `0x4e498D00ebB35923f76bD4cEd327b0006319EAf7` |
+| `ParityOrders` | `0xfe1f97542BE20b8D7d4fBb974FC7caffD935C9Ad` |
+| `ParityTimelock` | `0x62b501859be1234f0dD41E92a355Dd5e659C36Df` |
+| `ParityToken` | `0xb6e1A155E62577Fc4655A0bBcb1986ee040cA11f` |
+| `BurnAuction` | `0xcF933D8817257b112bc02D8d8C8Db0023558EB3B` |
+| `PositionRenderer` | `0x512ff37eDB7f00a448E7e9e0d1b687AeA097AA38` |
+
+An earlier oracle at `0x67613B2430A8DDF76E674CE3A17E7Bb170B4dcDC` is not used by anything.
 
 ## How a position works
 
