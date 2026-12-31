@@ -221,9 +221,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     }
 
     /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed. New positions stop
-    ///         counting on them at once.
+    ///         counting on them at once. Ask with zero to renew a withdrawal that was not taken in time: its shares keep their
+    ///         age, and it takes another day.
     function requestWithdraw(uint256 shares) external nonReentrant {
-        if (shares == 0) revert ZeroAmount();
+        if (shares == 0 && requests[msg.sender].shares == 0) revert ZeroAmount();
         super._update(msg.sender, address(this), shares);
         (uint256 late, uint256 early) = _takeFresh(msg.sender, shares);
         Fresh memory f = _aged(_freshAll);

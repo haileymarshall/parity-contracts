@@ -9,7 +9,7 @@ can cost. Not deployed on mainnet yet.
 | `ParityBook` | One per market. Prices, opens, closes and settles positions (ERC-721), and counts what is owed |
 | `ParityVault` | One per market. Holds all the money and supplies it to Tydro. Its depositors take the other side of every position |
 | `ParityOrders` | Limit orders with money in escrow. No owner |
-| `ParityTimelock` | Owns the settings. A change waits 48 hours, which can never be shortened, and is void three days later |
+| `ParityTimelock` | Owns the settings. A change waits 48 hours, which can never be shortened, and at most 30 days. It is void three days later |
 | `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
 | `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
 | `testnet/` | Stand-in for Tydro and free test tokens. Never deployed on mainnet |
@@ -30,6 +30,7 @@ would have given. Recording it is one call to `poke`. For positions that go on, 
 the same on each of them.
 
 After months without a call, bring the oracle up to date with `catchUp` and the book with `rollTo`, in as many parts as needed.
+Doing it in parts gives every day the same index as doing it at once.
 
 ## What must always hold
 
@@ -44,7 +45,8 @@ After months without a call, bring the oracle up to date with `catchUp` and the 
    guardian and the fee sink.
 7. Positions are priced and limited only on money that has been in the vault for several days (3.5 to 7 on mainnet) and is not
    waiting to leave. A visit of a day or two never makes a position cheaper or possible.
-8. Whoever leaves with money that has been here for days takes their exact part of gains still being shared out.
+8. Whoever leaves with money that had been here for days when they asked takes their exact part of gains still being shared out.
+   A withdrawal that was not taken in time can be renewed with `requestWithdraw(0)`, which keeps that part.
 
 ## Known and accepted
 

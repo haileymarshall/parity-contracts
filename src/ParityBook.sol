@@ -476,10 +476,14 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
 
     /// @dev One step, from a midnight to the next, for both meters. Positions that end there settle on `careful`. The two only
     ///      differ while the oracle has to fix midnights cautiously, and are one again at the next that was recorded in time.
+    ///      The careful one never counts what the ceiling already took from the other.
     function _next(Meter memory m, Meter memory careful, uint256 day) internal view returns (Meter memory, Meter memory) {
         (uint256 fixed_, uint256 line) = oracle.borrowIndexAt(address(asset), day);
         m = _step(m, line, day * 1 days);
-        return (m, fixed_ == line ? m : _step(careful, fixed_, day * 1 days));
+        if (fixed_ == line) return (m, m);
+        careful = _step(careful, fixed_, day * 1 days);
+        if (careful.value > m.value) careful.value = m.value;
+        return (m, careful);
     }
 
     function _step(Meter memory m, uint256 index, uint256 at) internal view returns (Meter memory) {

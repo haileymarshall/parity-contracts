@@ -84,6 +84,10 @@ contract ForkTest is Test {
     function test_mainnetLaunch() public {
         DeployMainnet d = new DeployMainnet();
         RateOracle oracle = new RateOracle(TYDRO, 24 hours, 7);
+        d.check(oracle);
+        RateOracle other = new RateOracle(TYDRO, 6 hours, 7);
+        vm.expectRevert("not our oracle");
+        d.check(other);
         vm.expectRevert("no readings yet");
         d.deploy(oracle, address(1), address(2), address(3));
         oracle.poke(Ink.USDC);

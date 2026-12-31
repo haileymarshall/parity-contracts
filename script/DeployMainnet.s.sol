@@ -56,6 +56,7 @@ contract DeployMainnet is Script {
         address guardian = vm.envAddress("GUARDIAN"); // can stop new positions
         address treasury = vm.envAddress("TREASURY"); // receives the one billion PARITY
         RateOracle oracle = RateOracle(vm.envAddress("ORACLE"));
+        check(oracle);
         vm.startBroadcast();
         (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, treasury);
         vm.stopBroadcast();
@@ -75,6 +76,12 @@ contract DeployMainnet is Script {
         vm.serializeAddress(j, "orders", address(orders));
         vm.serializeAddress(j, "renderer", address(book.renderer()));
         vm.writeJson(vm.serializeString(j, "markets", list), "./deployments/ink.json");
+    }
+
+    /// @dev The oracle decides every payout and can never be replaced, so its code must be exactly the code in this repository.
+    ///      It has no owner, so with this code nobody can have put false readings in it.
+    function check(RateOracle oracle) public {
+        require(address(oracle).codehash == address(new RateOracle(Ink.TYDRO, 24 hours, 7)).codehash, "not our oracle");
     }
 
     function deploy(RateOracle oracle, address admin, address guardian, address treasury)
