@@ -7,7 +7,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {ITydroPool} from "./interfaces/ITydroPool.sol";
+import {ILendingPool} from "./interfaces/ILendingPool.sol";
 
 interface IBook {
     function roll() external;
@@ -16,8 +16,8 @@ interface IBook {
     function atRisk() external view returns (uint256);
 }
 
-/// @notice Holds every unit of money in one market and supplies it to Tydro. Depositors are the other side of every
-///         position: they earn Tydro's supply rate plus the spread and fees, and they carry the rate risk.
+/// @notice Holds every unit of money in one market and supplies it to Morpho. Depositors are the other side of every
+///         position: they earn Morpho's supply rate plus the spread and fees, and they carry the rate risk.
 contract ParityVault is ERC20, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using Math for uint256;
@@ -33,8 +33,8 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     uint256 internal constant VIRTUAL_SHARES = 1e6;
 
     IERC20 public immutable asset;
-    IERC20 public immutable aToken;
-    ITydroPool public immutable pool;
+    IERC20 public immutable receipt;
+    ILendingPool public immutable pool;
     IBook public immutable book;
     /// @notice Most the vault takes from depositors. Fixed at deploy.
     uint256 public immutable depositCap;
@@ -75,7 +75,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     event WithdrawRequested(address indexed owner, uint256 shares, uint256 readyAt);
     event WithdrawCancelled(address indexed owner, uint256 shares);
     event Withdraw(address indexed owner, uint256 assets, uint256 shares);
-    event PaidInAToken(address indexed to, uint256 amount);
+    event PaidInReceipt(address indexed to, uint256 amount);
     event PaymentHeld(address indexed to, uint256 amount);
 
     error OnlyBook();
@@ -88,11 +88,11 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     error NoExit();
     error NotHere();
 
-    constructor(IERC20Metadata asset_, IERC20 aToken_, ITydroPool pool_, IBook book_, uint256 depositCap_, uint256 exitUtil_, uint256 settleTime_)
+    constructor(IERC20Metadata asset_, IERC20 receipt_, ILendingPool pool_, IBook book_, uint256 depositCap_, uint256 exitUtil_, uint256 settleTime_)
         ERC20(string.concat("Parity ", asset_.symbol(), " Vault"), string.concat("p", asset_.symbol()))
     {
         asset = asset_;
-        aToken = aToken_;
+        receipt = receipt_;
         pool = pool_;
         book = book_;
         depositCap = depositCap_;
@@ -114,7 +114,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
 
     /// @notice Everything held, including money owed to position holders.
     function grossAssets() public view returns (uint256) {
-        return (aToken.balanceOf(address(this)) + asset.balanceOf(address(this))).saturatingSub(totalOwed);
+        return (receipt.balanceOf(address(this)) + asset.balanceOf(address(this))).saturatingSub(totalOwed);
     }
 
     /// @notice What belongs to depositors: gross assets less everything accrued to position holders, and less recent
@@ -287,15 +287,15 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         _pay(to, amount);
     }
 
-    /// @notice Supply any waiting cash to Tydro. Anyone may call; it can only move money into the vault's own deposit.
+    /// @notice Supply any waiting cash to Morpho. Anyone may call; it can only move money into the vault's own deposit.
     function invest() external {
         _invest();
     }
 
     function _invest() internal {
         uint256 amount = asset.balanceOf(address(this));
-        // If Tydro is close to its supply cap, put in what fits. If it is full or paused, the money waits here instead
-        // of blocking anyone.
+        // If the pool takes only part of it, put in what fits. If it takes nothing, the money waits here instead of
+        // blocking anyone.
         for (uint256 i; i < 4 && amount != 0; ++i) {
             try pool.supply(address(asset), amount, address(this), 0) {
                 return;
@@ -321,9 +321,10 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         if (idle < amount) {
             try pool.withdraw(address(asset), amount - idle, address(this)) {}
             catch {
-                // Tydro has no cash to give back: pay in Tydro's own deposit token, which is worth the same.
+                // Morpho has no cash to give back: pay with the deposit itself. Its new owner can take it out of
+                // the pool as soon as there is cash.
                 if (idle != 0 && !asset.trySafeTransfer(to, idle)) _hold(to, idle);
-                if (aToken.trySafeTransfer(to, amount - idle)) emit PaidInAToken(to, amount - idle);
+                if (receipt.trySafeTransfer(to, amount - idle)) emit PaidInReceipt(to, amount - idle);
                 else _hold(to, amount - idle);
                 return;
             }

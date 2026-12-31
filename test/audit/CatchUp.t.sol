@@ -7,7 +7,7 @@ import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extens
 import {RateOracle} from "src/RateOracle.sol";
 import {ParityBook, IRenderer} from "src/ParityBook.sol";
 import {ParityVault} from "src/ParityVault.sol";
-import {ITydroPool} from "src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "src/interfaces/ILendingPool.sol";
 
 contract CatchUpTok is ERC20 {
     address public immutable boss;
@@ -30,8 +30,8 @@ contract CatchUpTok is ERC20 {
     }
 }
 
-/// Stand-in for Tydro with a flat rate that its admins can change: indexes grow in a straight line between changes.
-contract CatchUpPool is ITydroPool {
+/// Stand-in for Morpho with a flat rate that its admins can change: indexes grow in a straight line between changes.
+contract CatchUpPool is ILendingPool {
     CatchUpTok public immutable usdc;
     CatchUpTok public immutable aTok;
     uint256 public bIdx = 1.05e27;
@@ -86,7 +86,7 @@ contract CatchUpPool is ITydroPool {
 }
 
 /// After a silence of more than 100 days anyone may call `RateOracle.catchUp` before the book is rolled. It must not change
-/// what an open position is worth compared with rolling directly (`poke`): same Tydro, same readings, same block.
+/// what an open position is worth compared with rolling directly (`poke`): same Morpho, same readings, same block.
 contract CatchUpPayoutTest is Test {
     CatchUpTok usdc;
     CatchUpPool pool;
@@ -112,7 +112,7 @@ contract CatchUpPayoutTest is Test {
         oracle = new RateOracle(pool, 24 hours, 7); // as DeployOracle
         oracle.poke(address(usdc));
         _hours(24 * 9);
-        ParityBook.Params memory p = ParityBook.Params({ // as Ink.settings()
+        ParityBook.Params memory p = ParityBook.Params({ // as on mainnet
             width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18, maxEarn: 0.045e18,
             minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
         });
@@ -135,7 +135,7 @@ contract CatchUpPayoutTest is Test {
         (uint256 id,) = book.open(ParityBook.Kind.LOCK, 180 days, 100_000e6, 0, 10e18, type(uint256).max, 0, alice);
         vm.stopPrank();
         _hours(24);
-        pool.set(0.15e18, 0.1e18); // Tydro's admins move the flat rate from 6.3% to 15%, below the 20% ceiling
+        pool.set(0.15e18, 0.1e18); // Morpho's admins move the flat rate from 6.3% to 15%, below the 20% ceiling
         skip(130 days + 3 hours); // nobody calls anything
 
         uint256 snap = vm.snapshotState();

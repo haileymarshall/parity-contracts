@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {ITydroPool} from "./interfaces/ITydroPool.sol";
+import {ILendingPool} from "./interfaces/ILendingPool.sol";
 import {RateMath} from "./libraries/RateMath.sol";
 
-/// @notice Reads Tydro's own interest indexes and turns them into rates. No owner, no keeper key, no price feed.
+/// @notice Reads Morpho's own interest indexes and turns them into rates. No owner, no keeper key, no price feed.
 /// @dev The floating rate Parity settles against is the growth of these indexes, nothing else.
 contract RateOracle {
     struct Observation {
@@ -28,7 +28,7 @@ contract RateOracle {
     uint256 internal constant SLOTS = 128;
     uint256 public constant SPACING_DIVISOR = 24;
 
-    ITydroPool public immutable pool;
+    ILendingPool public immutable pool;
     /// @notice Length of the time-averaged rate.
     uint256 public immutable window;
     /// @notice How many days the slow average reaches back. Nothing opens until that much history exists. Zero turns it
@@ -54,7 +54,7 @@ contract RateOracle {
 
     error NotReady();
 
-    constructor(ITydroPool pool_, uint256 window_, uint256 anchorDays_) {
+    constructor(ILendingPool pool_, uint256 window_, uint256 anchorDays_) {
         pool = pool_;
         window = window_;
         anchorDays = anchorDays_;
@@ -180,9 +180,17 @@ contract RateOracle {
         return _at(last, _before(asset, n, last), day, s, b);
     }
 
+    /// @notice The indexes now, never below the last reading. Morpho's supply index falls when it writes off a loan, and rounding
+    ///         can take a hair off the borrow index. A rate below zero means nothing here, and must not stop anyone from
+    ///         closing or withdrawing. What the vault's money is worth does not come from here, so a loss shows there at once.
     function current(address asset) public view returns (uint256 supplyIndex, uint256 borrowIndex) {
         supplyIndex = pool.getReserveNormalizedIncome(asset);
         borrowIndex = pool.getReserveNormalizedVariableDebt(asset);
+        uint256 n = count[asset];
+        if (n == 0) return (supplyIndex, borrowIndex);
+        Observation memory last = _ring[asset][(n - 1) % SLOTS];
+        if (supplyIndex < last.supplyIndex) supplyIndex = last.supplyIndex;
+        if (borrowIndex < last.borrowIndex) borrowIndex = last.borrowIndex;
     }
 
     /// @notice Time-averaged yearly rates over at least `window`. After a quiet spell it reaches back to the last reading
@@ -201,9 +209,9 @@ contract RateOracle {
         }
     }
 
-    /// @notice Tydro's rates right now.
+    /// @notice Morpho's rates right now.
     function spot(address asset) public view returns (uint256 supplyRate, uint256 borrowRate) {
-        ITydroPool.ReserveData memory r = pool.getReserveData(asset);
+        ILendingPool.ReserveData memory r = pool.getReserveData(asset);
         supplyRate = r.currentLiquidityRate / 1e9;
         borrowRate = r.currentVariableBorrowRate / 1e9;
     }

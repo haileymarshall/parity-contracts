@@ -6,13 +6,13 @@ import {RateOracle} from "src/RateOracle.sol";
 import {ParityBook, IRenderer, IERC20, IERC20Metadata} from "src/ParityBook.sol";
 import {ParityVault} from "src/ParityVault.sol";
 import {PositionRenderer} from "src/PositionRenderer.sol";
-import {TestTydro, TestStable} from "src/testnet/TestTydro.sol";
+import {TestPool, TestStable} from "src/testnet/TestPool.sol";
 
 /// The only depositor leaves while a gain from an early close is still being shared out. The fix of the second audit
 /// gives that gain to "the last to leave". Somebody who puts in 1 USDC during the depositor's one-day wait becomes the
 /// last to leave instead, and walks away with the whole gain.
 contract LastLeaverTest is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -23,11 +23,11 @@ contract LastLeaverTest is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        // flat rates, as on Tydro's USDC market: 4% supply, 6.3% borrow
-        address a = tydro.list(address(usd), 0.04e18, 0.063e18, 0, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        // flat rates, as on Morpho's USDC market: 4% supply, 6.3% borrow
+        address a = lender.list(address(usd), 0.04e18, 0.063e18, 0, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         oracle.poke(address(usd));
         // the mainnet settings of script/DeployMainnet.s.sol
         ParityBook.Params memory p = ParityBook.Params({

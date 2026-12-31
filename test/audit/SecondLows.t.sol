@@ -8,7 +8,7 @@ import {ParityVault} from "../../src/ParityVault.sol";
 import {ParityToken} from "../../src/ParityToken.sol";
 import {ParityTimelock} from "../../src/ParityTimelock.sol";
 import {BurnAuction} from "../../src/BurnAuction.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
 
 /// The lower findings of the second outside audit, and checks of the design that came out of it.
 contract AuditSecondLowsTest is Base {
@@ -34,18 +34,18 @@ contract AuditSecondLowsTest is Base {
     }
 
     function rates(uint256 s, uint256 b, uint256 time, uint256 every) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         for (uint256 done; done < time;) {
             uint256 step = time - done < 1 hours ? time - done : 1 hours;
             skip(step);
             done += step;
             sx += sx * s / 1e18 * step / 365 days;
             bx += bx * b / 1e18 * step / 365 days;
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
             if (every != 0 && done % every == 0) book.roll();
         }
     }
@@ -101,7 +101,7 @@ contract AuditSecondLowsTest is Base {
     function test_9_aMarketNobodyCanLeaveIsRefused() public {
         ParityBook.Params memory p = defaults();
         p.maxUtil = 0;
-        IERC20 a = vault.aToken();
+        IERC20 a = vault.receipt();
         IRenderer r = book.renderer();
         vm.expectRevert(ParityVault.NoExit.selector);
         new ParityBook(IERC20Metadata(address(usd)), a, oracle, 1e12, gov, guard, sink, r, p);
@@ -144,7 +144,7 @@ contract AuditSecondLowsTest is Base {
         ParityBook.Params memory p = defaults();
         p.maxUtil = 0.4e18;
         (p.maxLock, p.maxDeposit, p.maxCap) = (1e12, 1e12, 1e12);
-        ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.aToken(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
+        ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.receipt(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
         vm.startPrank(gov);
         p.maxUtil = 0.401e18;
         vm.expectRevert(ParityBook.OutOfBounds.selector);

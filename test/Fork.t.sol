@@ -4,43 +4,45 @@ pragma solidity ^0.8.28;
 import {Test, console} from "forge-std/Test.sol";
 import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {ParityTimelock} from "../src/ParityTimelock.sol";
-import {DeployMainnet, Ink} from "../script/DeployMainnet.s.sol";
+import {DeployMainnet, Robinhood} from "../script/DeployMainnet.s.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
-import {ITydroPool} from "../src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
+import {MorphoPool} from "../src/MorphoPool.sol";
 
-/// @dev Runs against the real Tydro on Ink mainnet: INK_RPC=... forge test --mc ForkTest
+/// @dev Runs against the real Morpho on Robinhood Chain: ROBINHOOD_RPC=... forge test --mc ForkTest
 contract ForkTest is Test {
-    ITydroPool constant TYDRO = ITydroPool(0x2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA);
-
     function setUp() public {
-        string memory rpc = vm.envOr("INK_RPC", string(""));
+        string memory rpc = vm.envOr("ROBINHOOD_RPC", string(""));
         if (bytes(rpc).length == 0) vm.skip(true);
         vm.createSelectFork(rpc);
     }
 
-    function test_usdt0() public {
-        _run(0x0200C29006150606B650577BBE7B6248F58470c1);
+    /// The market is the one we think it is.
+    function test_market() public {
+        MorphoPool pool = new MorphoPool(Robinhood.MORPHO, Robinhood.MARKET);
+        assertEq(pool.asset(), Robinhood.USDG);
+        assertEq(IERC20Metadata(pool.collateral()).symbol(), "USDe");
+        assertEq(pool.lltv(), 0.915e18);
+        ILendingPool.ReserveData memory d = pool.getReserveData(Robinhood.USDG);
+        console.log("borrow and supply rate, bp a year:", d.currentVariableBorrowRate / 1e23, d.currentLiquidityRate / 1e23);
+        assertGt(d.currentVariableBorrowRate, d.currentLiquidityRate);
     }
 
     function test_usdg() public {
-        _run(0xe343167631d89B6Ffc58B88d6b7fB0228795491D);
-    }
-
-    function test_usdc() public {
-        _run(0x2D270e6886d130D724215A266106e6832161EAEd);
+        _run(Robinhood.USDG);
     }
 
     function _run(address asset) internal {
-        address aToken = TYDRO.getReserveData(asset).aTokenAddress;
-        RateOracle oracle = new RateOracle(TYDRO, 6 hours, 7);
+        MorphoPool pool = new MorphoPool(Robinhood.MORPHO, Robinhood.MARKET);
+        RateOracle oracle = new RateOracle(pool, 6 hours, 7);
         ParityBook.Params memory p = ParityBook.Params(0.03e18, 0.002e18, 0.5e18, 0.04e18, 0.25e18, 0.8e18, 0.08e18, 0.02e18, 1_000_000e6, 1_000_000e6, 1_000_000e6);
-        ParityBook book = new ParityBook(IERC20Metadata(asset), IERC20(aToken), oracle, 1_000_000e6, address(1), address(2), address(3), IRenderer(new PositionRenderer()), p);
+        ParityBook book = new ParityBook(IERC20Metadata(asset), IERC20(address(pool)), oracle, 1_000_000e6, address(1), address(2), address(3), IRenderer(new PositionRenderer()), p);
         ParityVault vault = book.vault();
-        vm.prank(aToken);
+        vm.prank(address(Robinhood.MORPHO));
         IERC20(asset).transfer(address(this), 60_000e6);
         IERC20(asset).approve(address(book), type(uint256).max);
         IERC20(asset).approve(address(vault), type(uint256).max);
@@ -55,7 +57,7 @@ contract ForkTest is Test {
         }
         skip(1 hours);
         bool full = IERC20(asset).balanceOf(address(vault)) != 0;
-        console.log(full ? "Tydro is at its deposit limit" : "Tydro is taking deposits");
+        console.log(full ? "Morpho is not taking deposits" : "Morpho is taking deposits");
         (uint256 a, ParityBook.Quote memory q) = book.open(ParityBook.Kind.LOCK, 30 days, 100_000e6, 0, 1e18, type(uint256).max, 0, address(5));
         console.log("30d lock, bp a year:", q.rate / 1e14);
         uint256 e = type(uint256).max;
@@ -83,29 +85,30 @@ contract ForkTest is Test {
     /// The mainnet script itself, with the settings it will launch with.
     function test_mainnetLaunch() public {
         DeployMainnet d = new DeployMainnet();
-        RateOracle oracle = new RateOracle(TYDRO, 24 hours, 7);
+        MorphoPool pool = new MorphoPool(Robinhood.MORPHO, Robinhood.MARKET);
+        RateOracle oracle = new RateOracle(pool, 24 hours, 7);
         d.check(oracle);
-        RateOracle other = new RateOracle(TYDRO, 6 hours, 7);
+        RateOracle other = new RateOracle(pool, 6 hours, 7);
         vm.expectRevert("not our oracle");
         d.check(other);
         vm.expectRevert("no readings yet");
         d.deploy(oracle, address(1), address(2), address(3));
-        oracle.poke(Ink.USDC);
+        oracle.poke(Robinhood.USDG);
         (ParityBook book, ParityOrders orders,, ParityTimelock lock) = d.deploy(oracle, address(1), address(2), address(3));
         assertEq(book.governor(), address(lock));
         assertEq(lock.getMinDelay(), 48 hours);
         assertTrue(orders.isBook(address(book)));
         ParityVault vault = book.vault();
-        vm.prank(TYDRO.getReserveData(Ink.USDC).aTokenAddress);
-        IERC20(Ink.USDC).transfer(address(this), 60_000e6);
-        IERC20(Ink.USDC).approve(address(book), type(uint256).max);
-        IERC20(Ink.USDC).approve(address(vault), type(uint256).max);
+        vm.prank(address(Robinhood.MORPHO));
+        IERC20(Robinhood.USDG).transfer(address(this), 60_000e6);
+        IERC20(Robinhood.USDG).approve(address(book), type(uint256).max);
+        IERC20(Robinhood.USDG).approve(address(vault), type(uint256).max);
         vault.deposit(20_000e6, address(this), 0);
         vm.expectRevert(RateOracle.NotReady.selector);
         book.quote(ParityBook.Kind.LOCK, 30 days, 5_000e6, 0);
         for (uint256 i; i < 9; ++i) {
             skip(1 days);
-            oracle.poke(Ink.USDC);
+            oracle.poke(Robinhood.USDG);
         }
         for (uint256 k; k < 3; ++k) {
             ParityBook.Kind kind = ParityBook.Kind(k);
@@ -115,7 +118,7 @@ contract ForkTest is Test {
             assertLe(book.closeValue(id), k == 1 ? 5_000e6 : q.cost);
         }
         skip(40 days);
-        oracle.poke(Ink.USDC);
+        oracle.poke(Robinhood.USDG);
         for (uint256 id = 1; id < 4; ++id) {
             book.settle(id);
         }

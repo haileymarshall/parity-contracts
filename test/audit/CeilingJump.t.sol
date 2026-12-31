@@ -7,13 +7,13 @@ import {RateOracle} from "../../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../../src/ParityBook.sol";
 import {ParityVault} from "../../src/ParityVault.sol";
 import {PositionRenderer} from "../../src/PositionRenderer.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "../../src/testnet/TestTydro.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "../../src/testnet/TestPool.sol";
 
 /// One LOCK above its ceiling makes liabilities() too high until its day is rolled. The share price then steps up
 /// in one block, and whoever deposited a second earlier owns part of the step.
 contract CeilingJumpTest is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -27,11 +27,11 @@ contract CeilingJumpTest is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        address a = tydro.list(address(usd), 0.04e18, 0.06e18, 0, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7); // as DeployOracle
-        // Ink.settings() and DEPOSIT_CAP from script/DeployMainnet.s.sol
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        address a = lender.list(address(usd), 0.04e18, 0.06e18, 0, 0);
+        oracle = new RateOracle(lender, 24 hours, 7); // as DeployOracle
+        // Mainnet settings and DEPOSIT_CAP from script/DeployMainnet.s.sol
         ParityBook.Params memory p = ParityBook.Params({
             width: 0.1e18, feeRate: 0.002e18, feeShare: 0.5e18, vol: 0.08e18, ceiling: 0.2e18, maxUtil: 0.4e18,
             maxEarn: 0.045e18, minBorrow: 0.06e18, maxLock: 500_000e6, maxDeposit: 250_000e6, maxCap: 500_000e6
@@ -54,20 +54,20 @@ contract CeilingJumpTest is Test {
         _hold(0.04e18, 0.06e18, 9 days); // a week of history at 4% / 6%
     }
 
-    /// Hold Tydro's supply and borrow rates for `time`, with a reading every hour.
+    /// Hold Morpho's supply and borrow rates for `time`, with a reading every hour.
     function _hold(uint256 s, uint256 b, uint256 time) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         for (uint256 done; done < time;) {
             uint256 step = time - done < 1 hours ? time - done : 1 hours;
             skip(step);
             done += step;
             supplyX += supplyX * s / 1e18 * step / 365 days;
             borrowX += borrowX * b / 1e18 * step / 365 days;
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
             book.roll();
         }
     }
@@ -85,7 +85,7 @@ contract CeilingJumpTest is Test {
         console2.log("A cost / ceiling", qa.cost, qa.maxPayout);
         console2.log("B cost / ceiling", qb.cost, qb.maxPayout);
 
-        // Tydro charges 40% until one second before A's midnight.
+        // Morpho charges 40% until one second before A's midnight.
         _hold(0.3e18, 0.4e18, qa.maturity - block.timestamp - 1);
         ParityBook.Position memory pa = book.position(a);
         (, uint256 index) = oracle.current(address(usd));

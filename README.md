@@ -1,34 +1,31 @@
 # Parity contracts
 
-Fixed rates for Tydro (an Aave v3.x market) on Ink. Fix what a loan costs, fix what a deposit earns, or cap what a loan
-can cost. Live on Ink mainnet since 31 December 2026; positions open from
-8 January 2027.
+Fixed rates for one Morpho market on Robinhood Chain (chain 4663): USDG lent against USDe. Fix what a loan costs, fix what a
+deposit earns, or cap what a loan can cost. Not deployed yet.
 
 | Contract | Job |
 | :-- | :-- |
-| `RateOracle` | Reads Tydro's interest indexes. Keeps a windowed average, a slow average and a fixed reading for every 00:00 UTC. No owner |
+| `MorphoPool` | The Morpho market behind an Aave-shaped interface, and a receipt for money in it that can be passed on. No owner |
+| `RateOracle` | Reads Morpho's interest indexes. Keeps a windowed average, a slow average and a fixed reading for every 00:00 UTC. No owner |
 | `ParityBook` | One per market. Prices, opens, closes and settles positions (ERC-721), and counts what is owed |
-| `ParityVault` | One per market. Holds all the money and supplies it to Tydro. Its depositors take the other side of every position |
+| `ParityVault` | One per market. Holds all the money and supplies it to Morpho. Its depositors take the other side of every position |
 | `ParityOrders` | Limit orders with money in escrow. No owner |
 | `ParityTimelock` | Owns the settings. A change waits 48 hours, which can never be shortened, and at most 30 days. It is void three days later |
 | `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
 | `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
-| `testnet/` | Stand-in for Tydro and free test tokens. Never deployed on mainnet |
+| `testnet/` | Stand-in for Morpho and free test tokens. Never deployed on mainnet |
 
-## Addresses on Ink (chain 57073)
+## What changed from the version audited on Ink
 
-| Contract | Address |
-| :-- | :-- |
-| `RateOracle` | `0xb5F86d102AED77695F75c75Ae9130bB378C9c24c` |
-| `ParityBook` (USDC) | `0x11376B6B55f87753dA193ed61A3FaF596bA96a2d` |
-| `ParityVault` (USDC) | `0x4e498D00ebB35923f76bD4cEd327b0006319EAf7` |
-| `ParityOrders` | `0xfe1f97542BE20b8D7d4fBb974FC7caffD935C9Ad` |
-| `ParityTimelock` | `0x62b501859be1234f0dD41E92a355Dd5e659C36Df` |
-| `ParityToken` | `0xb6e1A155E62577Fc4655A0bBcb1986ee040cA11f` |
-| `BurnAuction` | `0xcF933D8817257b112bc02D8d8C8Db0023558EB3B` |
-| `PositionRenderer` | `0x512ff37eDB7f00a448E7e9e0d1b687AeA097AA38` |
+The Ink version followed Tydro, an Aave v3 market, and was audited four times. This one differs only here:
 
-An earlier oracle at `0x67613B2430A8DDF76E674CE3A17E7Bb170B4dcDC` is not used by anything.
+- `MorphoPool` is new. It holds the Morpho position, counts each depositor's shares, and works out interest up to this second with
+  the same sums as Morpho.
+- `RateOracle.current` never returns less than the last reading. Aave's indexes only grow. Morpho's supply index falls when it
+  writes off a loan, and rounding can take a hair off the borrow index. Without this, one written-off loan would have stopped every
+  withdrawal.
+- `DeployMainnet.s.sol`: the market, its settings, and a check that the pool's code is ours.
+- Names and comments. The logic of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
 
 ## How a position works
 
@@ -50,7 +47,7 @@ Doing it in parts gives every day the same index as doing it at once.
 
 ## What must always hold
 
-1. `vault.grossAssets() >= book.reserved()`, give or take a few units of aToken rounding.
+1. `vault.grossAssets() >= book.reserved()`, give or take a few units of rounding.
 2. `reserved` is exactly the sum of `maxPayout + fee` over open positions, and returns to zero when all have ended.
 3. Nobody can stop a holder closing or settling, or a depositor withdrawing money that backs nothing, down to `exitUtil`:
    those who stay never end up with positions using more than that share of their money (50% on mainnet). One address the token
@@ -66,24 +63,35 @@ Doing it in parts gives every day the same index as doing it at once.
 
 ## Known and accepted
 
-- **Someone rich can hold Tydro's rate up for a long time.** The oracle limits what a push of hours can do. A push held until
-  maturity really is what Tydro charged, so it is paid. `maxLock`, `maxCap` and `maxDeposit` are set far below the cash idle in
-  Tydro's market, so that holding it costs more than it pays.
-- **Tydro's admins set its rates.** On 30 December 2026 USDC cost a flat 6.30% however much was borrowed, so nobody else can move
-  it. When they do, it moves in one step, and prices here only look back: whoever hears first can buy at the old price, up to
-  `maxLock` and `maxCap`. The guardian watches Tydro's rate settings and pauses new positions when they change.
+- **Someone rich can hold Morpho's rate up for a long time.** Whoever borrows or withdraws the idle cash (39.7M on 31 December 2026)
+  makes loans four times dearer, and more by the day. The oracle limits what a push of hours can do. A push held until maturity
+  really is what Morpho charged, so it is paid. `maxLock`, `maxCap` and `maxDeposit` are set far below that idle cash, so that
+  holding it costs more than it pays.
+- **One lender supplies 99.9% of the market** (31 December 2026, one address, a vault that many people pay into). If it takes its idle
+  cash out, the rate jumps, at no cost to it, and whoever runs it knows first. The size limits are what bounds the damage: the most
+  that all locks and caps together can ever pay is set aside from depositors' money, and at most 40% of that money is at risk.
+- **Morpho can write off loans.** If USDe falls faster than loans against it can be closed, everyone who lent shares the loss, the
+  vault included. Depositors carry it first. If it is larger than what they own, positions are paid from what is left, first come,
+  first served. The keeper pauses new positions when it sees one, if it has the guardian's key.
+- **After a write-off the supply rate reads as zero** in the averages until the index passes its old height, so no fixed deposits
+  are sold for a while.
+- **If every loan is paid back, Morpho starts its borrow index again from one**, and the rate reads as zero until it passes its old
+  height. Locks and caps then pay less than new loans cost. This takes all 350M being paid back.
+- **Morpho's owner can take up to a quarter of the interest that lenders earn.** Today it takes nothing. It can change nothing else here.
+- **Rewards that others hand out for lending on Morpho** go to `MorphoPool` and cannot be collected.
 - **When rates fall, depositors can take out less for a while.** Positions can then still cost them more than on the first day,
   and those who stay must never carry more than `exitUtil`.
 - **The governor is trusted to set sensible prices** for new positions, 48 hours ahead and in public.
-- **Tydro is trusted.** A loss there is a loss here. When it has no cash, payouts are made in its aToken.
+- **Morpho, its rate model, and the price feed of its market are trusted.** When Morpho has no cash, payouts are made in `MorphoPool`
+  receipts, which anyone can turn into USDG there once there is cash.
 - **The token issuers are trusted.** If one blocks the vault itself, its money is stuck.
-- **Fee-on-transfer and rebasing assets are not supported.** Mainnet uses USDC only.
+- **Fee-on-transfer and rebasing assets are not supported.** Mainnet uses USDG only.
 - **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
   carry every loss up to the second they claim, losses build up slowly, and money that is waiting does not count when new
   positions are priced or limited.
 - **Asking to leave can raise the price of new positions**, and staying after all does not undo that for some days. Buyers are
   protected by the limits they set, depositors who stay by the higher price.
-- **An order waits while Tydro's rate is over 5% worse for its maker than its averages**, so that whoever fills it cannot push it.
+- **An order waits while Morpho's rate is over 5% worse for its maker than its averages**, so that whoever fills it cannot push it.
   Within that, it fills at any rate its maker said they would accept.
 - **An ended position that nobody settled keeps its largest payout out of reach** of withdrawals, though it no longer counts as risk.
   Anyone can settle it.
@@ -100,8 +108,8 @@ Doing it in parts gives every day the same index as doing it at once.
 
 ```bash
 git submodule update --init
-forge test                                                         # unit, attack and random-action tests
-INK_RPC=https://rpc-gel.inkonchain.com forge test --mc ForkTest    # against the real Tydro, launch script included
+forge test   # unit, attack and random-action tests. test/morpho runs Morpho's own bytecode
+ROBINHOOD_RPC=https://rpc.mainnet.chain.robinhood.com forge test --mc ForkTest   # against the real Morpho, launch script included
 ```
 
 Mainnet settings are in `script/DeployMainnet.s.sol`.

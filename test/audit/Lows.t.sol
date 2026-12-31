@@ -7,7 +7,7 @@ import {ParityBook} from "../../src/ParityBook.sol";
 import {ParityToken} from "../../src/ParityToken.sol";
 import {BurnAuction} from "../../src/BurnAuction.sol";
 import {RateOracle} from "../../src/RateOracle.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
 
 contract Worthless {
     function balanceOf(address) external pure returns (uint256) {
@@ -43,18 +43,18 @@ contract AuditLowsTest is Base {
     }
 
     function rates(uint256 s, uint256 b, uint256 time) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         for (uint256 done; done < time;) {
             uint256 step = time - done < 1 days ? time - done : 1 days;
             skip(step);
             done += step;
             sx += sx * s / 1e18 * step / 365 days;
             bx += bx * b / 1e18 * step / 365 days;
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
         }
     }
 
@@ -131,7 +131,7 @@ contract AuditLowsTest is Base {
         skip(1 days);
         uint256 got = vault.claimWithdraw(shares, 0);
         vm.stopPrank();
-        assertLt(got, 150_000e6 + 25e6, "more than a day of Tydro's own interest");
+        assertLt(got, 150_000e6 + 25e6, "more than a day of Morpho's own interest");
         skip(7 days);
         assertGt(vault.convertToAssets(vault.balanceOf(lp)), 100_000e6);
     }
@@ -195,7 +195,7 @@ contract AuditLowsTest is Base {
         p = defaults();
         p.maxUtil = 0.4e18;
         (p.maxLock, p.maxDeposit, p.maxCap) = (1e12, 1e12, 1e12);
-        ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.aToken(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
+        ParityBook b = new ParityBook(IERC20Metadata(address(usd)), vault.receipt(), oracle, 1e12, gov, guard, sink, book.renderer(), p);
         p.maxUtil = 0.51e18;
         vm.prank(gov);
         vm.expectRevert(ParityBook.OutOfBounds.selector);

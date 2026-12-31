@@ -7,12 +7,12 @@ import {RateOracle} from "../../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../../src/ParityBook.sol";
 import {ParityVault} from "../../src/ParityVault.sol";
 import {PositionRenderer} from "../../src/PositionRenderer.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "../../src/testnet/TestTydro.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "../../src/testnet/TestPool.sol";
 
 /// @dev Mainnet settings from script/DeployMainnet.s.sol (window 24h, anchor 7 days, deposit cap 250k) on the stand-in pool.
 contract LatePokeProof is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -23,10 +23,10 @@ contract LatePokeProof is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        address a = tydro.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        address a = lender.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         oracle.poke(address(usd));
         for (uint256 i; i < 9 * 24; ++i) {
             skip(1 hours);
@@ -54,17 +54,17 @@ contract LatePokeProof is Test {
     uint256 sx;
     uint256 bx;
 
-    /// Tydro at supply `s` and borrow `b` a year for `time`, with no reading taken.
+    /// Morpho at supply `s` and borrow `b` a year for `time`, with no reading taken.
     function _run(uint256 s, uint256 b, uint256 time) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         skip(time);
         sx += sx * s / 1e18 * time / 365 days;
         bx += bx * b / 1e18 * time / 365 days;
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
     }
 
     /// Money counts only once it has settled.
@@ -76,7 +76,7 @@ contract LatePokeProof is Test {
     }
 
     /// README: positions "settle on that midnight's index, whoever settles and however late". With no reading between
-    /// three days before maturity and three days after, what Tydro charged after maturity is paid to the holder.
+    /// three days before maturity and three days after, what Morpho charged after maturity is paid to the holder.
     function test_ratesAfterMaturityAreNotPaid() public {
         vm.prank(lp);
         vault.deposit(250_000e6, lp, 0);
@@ -90,7 +90,7 @@ contract LatePokeProof is Test {
         book.roll(); // last reading: three days before maturity
         _run(0.034e18, 0.05e18, 3 days); // 5% all the way to maturity
         uint256 snap = vm.snapshotState();
-        uint256 atMidnight = book.settle(id); // settled at 00:00: what Tydro really charged
+        uint256 atMidnight = book.settle(id); // settled at 00:00: what Morpho really charged
         vm.revertToState(snap);
         _run(0.2e18, 0.25e18, 3 days); // 25% for three days after maturity, nobody touches the market
         uint256 late = book.settle(id);

@@ -9,7 +9,7 @@ import {ParityToken} from "../src/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {RateMath} from "../src/libraries/RateMath.sol";
-import {ITydroPool} from "../src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
 
 contract ParityTest is Base {
     function setUp() public {
@@ -51,7 +51,7 @@ contract ParityTest is Base {
     }
 
     function test_oracle_notReadyBlocksOpening() public {
-        RateOracle fresh = new RateOracle(tydro, 6 hours, 0);
+        RateOracle fresh = new RateOracle(lender, 6 hours, 0);
         vm.expectRevert(RateOracle.NotReady.selector);
         fresh.band(address(usd));
     }
@@ -63,12 +63,12 @@ contract ParityTest is Base {
         (, uint256 i0) = oracle.current(address(usd));
         vm.warp(q.maturity);
         (, uint256 i1) = oracle.current(address(usd));
-        uint256 owedToTydro = n * (i1 - i0) / i0;
+        uint256 owedToMorpho = n * (i1 - i0) / i0;
         uint256 before = usd.balanceOf(alice);
         book.settle(id);
         uint256 got = usd.balanceOf(alice) - before;
-        // The payout is Tydro's interest, so the borrower's whole cost is what they paid up front.
-        assertApproxEqAbs(got, owedToTydro, 2);
+        // The payout is Morpho's interest, so the borrower's whole cost is what they paid up front.
+        assertApproxEqAbs(got, owedToMorpho, 2);
         uint256 t = q.maturity - book_start;
         assertApproxEqAbs(q.cost, n * q.rate * t / 1e18 / 365 days, 1);
     }
@@ -121,22 +121,22 @@ contract ParityTest is Base {
     function test_spikingTheSpotRateOnlyHurtsTheTrader() public {
         lpDeposit(1_000_000e6);
         uint256 fair = book.quote(LOCK, 30 days, 100_000e6, 0).cost;
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentVariableBorrowRate = 0.15e27;
         d.currentLiquidityRate = 0.8e27;
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         assertGt(book.quote(LOCK, 30 days, 100_000e6, 0).cost, fair);
         (, , , uint256 hi) = oracle.band(address(usd));
         assertEq(hi, 0.15e18);
         // past the ceiling nothing is sold at all
         d.currentVariableBorrowRate = 0.9e27;
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         vm.expectRevert(ParityBook.NoRate.selector);
         book.quote(LOCK, 30 days, 100_000e6, 0);
         // pushing it to zero cannot make a lock cheaper, nor a deposit pay more
         d.currentVariableBorrowRate = 0;
         d.currentLiquidityRate = 0;
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         assertGe(book.quote(LOCK, 30 days, 100_000e6, 0).cost + 100_000e6 * 3 / 1000, fair);
     }
 
@@ -175,13 +175,13 @@ contract ParityTest is Base {
         assertGt(vault.convertToAssets(s), 499_000e6);
     }
 
-    function test_vault_paysInDepositTokenWhenTydroHasNoCash() public {
+    function test_vault_paysInDepositTokenWhenMorphoHasNoCash() public {
         lpDeposit(100_000e6);
         (uint256 id, ParityBook.Quote memory q) = openAs(alice, EARN, 7 days, 10_000e6, 0);
         vm.warp(q.maturity);
-        vm.mockCallRevert(address(tydro), abi.encodeWithSelector(ITydroPool.withdraw.selector), "no cash");
+        vm.mockCallRevert(address(lender), abi.encodeWithSelector(ILendingPool.withdraw.selector), "no cash");
         book.settle(id);
-        assertApproxEqAbs(vault.aToken().balanceOf(alice), q.maxPayout, 2);
+        assertApproxEqAbs(vault.receipt().balanceOf(alice), q.maxPayout, 2);
     }
 
     function test_onlyHolderClosesAndAnyoneSettles() public {
@@ -327,17 +327,17 @@ contract ParityTest is Base {
     }
 }
 
-contract TydroFullTest is Base {
+contract PoolFullTest is Base {
     function setUp() public {
         deployLocal();
     }
 
-    function test_noFixedDepositsWhileTydroIsFull_andAnyoneCanInvestLater() public {
-        vm.mockCallRevert(address(tydro), abi.encodeWithSelector(ITydroPool.supply.selector), "cap");
+    function test_noFixedDepositsWhileMorphoIsFull_andAnyoneCanInvestLater() public {
+        vm.mockCallRevert(address(lender), abi.encodeWithSelector(ILendingPool.supply.selector), "cap");
         lpDeposit(100_000e6);
         assertEq(usd.balanceOf(address(vault)), 100_000e6);
         vm.prank(alice);
-        vm.expectRevert(ParityBook.TydroFull.selector);
+        vm.expectRevert(ParityBook.PoolFull.selector);
         book.open(EARN, 30 days, 1_000e6, 0, 0, type(uint256).max, 0, alice);
         openAs(alice, LOCK, 30 days, 10_000e6, 0);
         vm.clearMockedCalls();

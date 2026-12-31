@@ -2,7 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {ITydroPool} from "../interfaces/ITydroPool.sol";
+import {ILendingPool} from "../interfaces/ILendingPool.sol";
 
 /// @notice TESTNET ONLY. A stablecoin with no value that anyone can claim once a day.
 contract TestStable is ERC20 {
@@ -28,21 +28,21 @@ contract TestStable is ERC20 {
     }
 
     function mint(address to, uint256 a) external {
-        if (msg.sender != minter && msg.sender != TestTydro(minter).deployer()) revert OnlyMinter();
+        if (msg.sender != minter && msg.sender != TestPool(minter).deployer()) revert OnlyMinter();
         _mint(to, a);
     }
 }
 
 /// @notice TESTNET ONLY. The interest-bearing deposit token of the stand-in pool.
-contract TestAToken {
-    TestTydro public immutable pool;
+contract TestReceipt {
+    TestPool public immutable pool;
     address public immutable underlying;
     mapping(address => uint256) public scaled;
 
     event Transfer(address indexed from, address indexed to, uint256 value);
 
     constructor(address u) {
-        pool = TestTydro(msg.sender);
+        pool = TestPool(msg.sender);
         underlying = u;
     }
 
@@ -76,11 +76,11 @@ contract TestAToken {
     }
 }
 
-/// @notice TESTNET ONLY. Tydro is not on Ink Sepolia, so this stands in for it: same calls, same index maths, with
+/// @notice TESTNET ONLY. Stands in for `MorphoPool` and the market behind it: same calls, same index maths, with
 ///         rates that wander the way real ones do. It creates its own test interest out of thin air.
-contract TestTydro is ITydroPool {
+contract TestPool is ILendingPool {
     struct Reserve {
-        TestAToken aToken;
+        TestReceipt receipt;
         uint64 supplyBase; // WAD a year
         uint64 borrowBase;
         uint64 swing; // WAD: 0.3e18 moves the rate 30% either way
@@ -93,8 +93,8 @@ contract TestTydro is ITydroPool {
     address[] public assets;
 
     function list(address asset, uint64 supplyBase, uint64 borrowBase, uint64 swing, uint40 phase) external returns (address) {
-        require(msg.sender == deployer && address(reserves[asset].aToken) == address(0) && swing <= 0.5e18);
-        TestAToken a = new TestAToken(asset);
+        require(msg.sender == deployer && address(reserves[asset].receipt) == address(0) && swing <= 0.5e18);
+        TestReceipt a = new TestReceipt(asset);
         reserves[asset] = Reserve(a, supplyBase, borrowBase, swing, uint40(block.timestamp), phase);
         assets.push(asset);
         return address(a);
@@ -102,11 +102,11 @@ contract TestTydro is ITydroPool {
 
     function supply(address asset, uint256 amount, address onBehalfOf, uint16) external {
         ERC20(asset).transferFrom(msg.sender, address(this), amount);
-        reserves[asset].aToken.add(onBehalfOf, amount);
+        reserves[asset].receipt.add(onBehalfOf, amount);
     }
 
     function withdraw(address asset, uint256 amount, address to) external returns (uint256) {
-        reserves[asset].aToken.remove(msg.sender, amount);
+        reserves[asset].receipt.remove(msg.sender, amount);
         uint256 have = ERC20(asset).balanceOf(address(this));
         if (have < amount) TestStable(asset).mint(address(this), amount - have);
         ERC20(asset).transfer(to, amount);
@@ -162,6 +162,6 @@ contract TestTydro is ITydroPool {
         d.currentLiquidityRate = uint128(_rate(asset, false) * 1e9);
         d.currentVariableBorrowRate = uint128(_rate(asset, true) * 1e9);
         d.lastUpdateTimestamp = uint40(block.timestamp);
-        d.aTokenAddress = address(reserves[asset].aToken);
+        d.aTokenAddress = address(reserves[asset].receipt);
     }
 }

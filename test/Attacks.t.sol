@@ -7,7 +7,7 @@ import {ParityVault} from "../src/ParityVault.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {ParityToken} from "../src/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
-import {ITydroPool} from "../src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @dev Every attack found in review, kept so it can never come back.
@@ -30,18 +30,18 @@ contract AttacksTest is Base {
         (supplyX, borrowX) = oracle.current(address(usd));
     }
 
-    /// Hold Tydro's rates at `s` and `b` a year for `time`, with readings on the way.
+    /// Hold Morpho's rates at `s` and `b` a year for `time`, with readings on the way.
     function _hold(uint256 s, uint256 b, uint256 time) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         for (uint256 done; done < time; done += 1 hours) {
             skip(1 hours);
             supplyX += supplyX * s / 1e18 * 1 hours / 365 days;
             borrowX += borrowX * b / 1e18 * 1 hours / 365 days;
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
             book.roll();
         }
     }
@@ -210,14 +210,14 @@ contract AttacksTest is Base {
         openAs(bob, LOCK, 30 days, 200_000e6, 0);
     }
 
-    function test_nothingOpensWhileTydroIsPausedOrFrozen() public {
+    function test_nothingOpensWhileMorphoIsPausedOrFrozen() public {
         lpDeposit(100_000e6);
         for (uint256 bit = 57; bit <= 60; bit += 3) {
-            ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+            ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
             d.configuration = d.configuration | (1 << bit);
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
             vm.prank(alice);
-            vm.expectRevert(ParityBook.TydroFull.selector);
+            vm.expectRevert(ParityBook.PoolFull.selector);
             book.open(LOCK, 30 days, 1_000e6, 0, 10e18, type(uint256).max, 0, alice);
             vm.clearMockedCalls();
         }
@@ -238,7 +238,7 @@ contract AttacksTest is Base {
     }
 
     function test_whatFitsGoesIn() public {
-        vm.mockCallRevert(address(tydro), abi.encodeCall(ITydroPool.supply, (address(usd), 100_000e6, address(vault), 0)), "cap");
+        vm.mockCallRevert(address(lender), abi.encodeCall(ILendingPool.supply, (address(usd), 100_000e6, address(vault), 0)), "cap");
         lpDeposit(100_000e6);
         assertEq(usd.balanceOf(address(vault)), 75_000e6);
     }

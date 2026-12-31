@@ -8,11 +8,11 @@ import {ParityBook, IRenderer} from "src/ParityBook.sol";
 import {ParityVault} from "src/ParityVault.sol";
 import {ParityTimelock} from "src/ParityTimelock.sol";
 import {PositionRenderer} from "src/PositionRenderer.sol";
-import {ITydroPool} from "src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "src/testnet/TestTydro.sol";
+import {ILendingPool} from "src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "src/testnet/TestPool.sol";
 
 contract StaleRequestProof is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -35,10 +35,10 @@ contract StaleRequestProof is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        aTok = tydro.list(address(usd), uint64(S), uint64(B), 0, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        aTok = lender.list(address(usd), uint64(S), uint64(B), 0, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         renderer = new PositionRenderer();
         book = make(gov);
         vault = book.vault();
@@ -64,15 +64,15 @@ contract StaleRequestProof is Test {
     }
 
     function spot(uint256 s, uint256 b) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
     }
 
     function remock() internal {
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
     }
 
     function hold(uint256 s, uint256 b, uint256 time, uint256 every) internal {

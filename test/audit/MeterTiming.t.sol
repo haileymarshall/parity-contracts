@@ -7,7 +7,7 @@ import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extens
 import {RateOracle} from "src/RateOracle.sol";
 import {ParityBook, IRenderer} from "src/ParityBook.sol";
 import {ParityVault} from "src/ParityVault.sol";
-import {ITydroPool} from "src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "src/interfaces/ILendingPool.sol";
 
 contract Usd is ERC20("USD Coin", "USDC") {
     function decimals() public pure override returns (uint8) {
@@ -54,11 +54,11 @@ contract AToken {
     }
 }
 
-/// A stand-in for Tydro whose rates are set by hand, as Tydro's admins set them. Indexes grow in a straight line
+/// A stand-in for Morpho whose rates are set by hand, as Morpho's admins set them. Indexes grow in a straight line
 /// between changes.
-contract Pool is ITydroPool {
+contract Pool is ILendingPool {
     Usd public immutable usd;
-    AToken public immutable aToken;
+    AToken public immutable receipt;
     uint256 public borrowRate;
     uint256 public supplyRate;
     uint256 internal _b = 1e27;
@@ -67,7 +67,7 @@ contract Pool is ITydroPool {
 
     constructor(Usd usd_, uint256 b, uint256 s) {
         usd = usd_;
-        aToken = new AToken();
+        receipt = new AToken();
         borrowRate = b;
         supplyRate = s;
         _at = block.timestamp;
@@ -88,11 +88,11 @@ contract Pool is ITydroPool {
 
     function supply(address, uint256 amount, address onBehalfOf, uint16) external {
         usd.transferFrom(msg.sender, address(this), amount);
-        aToken.add(onBehalfOf, amount);
+        receipt.add(onBehalfOf, amount);
     }
 
     function withdraw(address, uint256 amount, address to) external returns (uint256) {
-        aToken.remove(msg.sender, amount);
+        receipt.remove(msg.sender, amount);
         uint256 have = usd.balanceOf(address(this));
         if (have < amount) usd.mint(address(this), amount - have); // interest
         usd.transfer(to, amount);
@@ -113,7 +113,7 @@ contract Pool is ITydroPool {
         d.currentLiquidityRate = uint128(supplyRate * 1e9);
         d.currentVariableBorrowRate = uint128(borrowRate * 1e9);
         d.lastUpdateTimestamp = uint40(block.timestamp);
-        d.aTokenAddress = address(aToken);
+        d.aTokenAddress = address(receipt);
     }
 }
 
@@ -153,7 +153,7 @@ contract MeterTimingTest is Test {
         });
         book = new ParityBook(
             IERC20Metadata(address(usd)),
-            IERC20(address(pool.aToken())),
+            IERC20(address(pool.receipt())),
             oracle,
             250_000e6,
             address(0xA11CE),
@@ -177,7 +177,7 @@ contract MeterTimingTest is Test {
         }
     }
 
-    /// The same LOCK, the same Tydro rates, the same midnights in the oracle. The only difference is whether somebody
+    /// The same LOCK, the same Morpho rates, the same midnights in the oracle. The only difference is whether somebody
     /// made two free calls to `roll`. What the holder is paid must not depend on that.
     function test_payoutDoesNotDependOnWhoCallsRollWhen() public {
         vm.prank(alice);

@@ -6,13 +6,13 @@ import {RateOracle} from "../../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../../src/ParityBook.sol";
 import {ParityVault} from "../../src/ParityVault.sol";
 import {PositionRenderer} from "../../src/PositionRenderer.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "../../src/testnet/TestTydro.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "../../src/testnet/TestPool.sol";
 
 /// Liabilities stop at the SUM of ceilings, payouts at each position's OWN ceiling. The surplus is hidden from the share price
 /// until the roll (different days) or until the last settle (same day), so a deposit made before that takes part of it.
 contract CeilingSurplus is Test {
-    TestTydro tydro; TestStable usd; RateOracle oracle; ParityBook book; ParityVault vault; address aTok;
+    TestPool lender; TestStable usd; RateOracle oracle; ParityBook book; ParityVault vault; address aTok;
     address lp = makeAddr("lp"); address alice = makeAddr("alice"); address bob = makeAddr("bob"); address carol = makeAddr("carol"); address eve = makeAddr("eve");
     address gov = makeAddr("gov");
     uint256 supplyX; uint256 borrowX;
@@ -37,25 +37,25 @@ contract CeilingSurplus is Test {
     }
     function setUp() public virtual {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        aTok = tydro.list(address(usd), 0.04e18, 0.06e18, 0, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        aTok = lender.list(address(usd), 0.04e18, 0.06e18, 0, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         mk(P());
         oracle.poke(address(usd));
         (supplyX, borrowX) = oracle.current(address(usd));
         _hold(0.04e18, 0.06e18, 9 days);
     }
     function _run(uint256 s, uint256 b, uint256 time) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
         skip(time);
         supplyX += supplyX * s / 1e18 * time / 365 days;
         borrowX += borrowX * b / 1e18 * time / 365 days;
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(supplyX));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(borrowX));
     }
     function _hold(uint256 s, uint256 b, uint256 time) internal {
         for (uint256 done; done < time;) {

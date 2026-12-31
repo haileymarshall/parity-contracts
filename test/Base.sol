@@ -7,10 +7,10 @@ import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
-import {TestTydro, TestStable} from "../src/testnet/TestTydro.sol";
+import {TestPool, TestStable} from "../src/testnet/TestPool.sol";
 
 abstract contract Base is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -34,12 +34,12 @@ abstract contract Base is Test {
         return 0;
     }
 
-    function deployLocal() internal {
+    function deployLocal() internal virtual {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        address a = tydro.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
-        oracle = new RateOracle(tydro, 6 hours, anchorDays());
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        address a = lender.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
+        oracle = new RateOracle(lender, 6 hours, anchorDays());
         book = new ParityBook(IERC20Metadata(address(usd)), IERC20(a), oracle, 10_000_000e6, gov, guard, sink, IRenderer(new PositionRenderer()), defaults());
         vault = book.vault();
         oracle.poke(address(usd));

@@ -7,7 +7,7 @@ import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extens
 import {RateOracle} from "src/RateOracle.sol";
 import {ParityBook, IRenderer} from "src/ParityBook.sol";
 import {ParityVault} from "src/ParityVault.sol";
-import {ITydroPool} from "src/interfaces/ITydroPool.sol";
+import {ILendingPool} from "src/interfaces/ILendingPool.sol";
 
 contract LateTok is ERC20 {
     address public immutable boss;
@@ -30,8 +30,8 @@ contract LateTok is ERC20 {
     }
 }
 
-/// Stand-in for Tydro with a flat rate that its admins can change: indexes grow in a straight line between changes.
-contract LatePool is ITydroPool {
+/// Stand-in for Morpho with a flat rate that its admins can change: indexes grow in a straight line between changes.
+contract LatePool is ILendingPool {
     LateTok public immutable usdc;
     LateTok public immutable aTok;
     uint256 public bIdx = 1.05e27;
@@ -122,7 +122,7 @@ contract CarefulAboveMeterTest is Test {
         book = new LateBook(IERC20Metadata(address(usdc)), IERC20(address(pool.aTok())), oracle, p);
     }
 
-    /// Sixty steps: Tydro's flat rate is set somewhere between 1% and 60%, between 1 and 71 hours pass, and then somebody
+    /// Sixty steps: Morpho's flat rate is set somewhere between 1% and 60%, between 1 and 71 hours pass, and then somebody
     /// calls either `oracle.poke` or `book.roll`. Nothing else happens.
     function test_carefulMeterNeverStandsAboveTheMeter() public {
         uint256 seed = 41240392176199211793525636534720695332739291889854200375;

@@ -7,12 +7,12 @@ import {RateOracle} from "../../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../../src/ParityBook.sol";
 import {ParityVault} from "../../src/ParityVault.sol";
 import {PositionRenderer} from "../../src/PositionRenderer.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "../../src/testnet/TestTydro.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "../../src/testnet/TestPool.sol";
 
 /// @dev Mainnet settings from script/DeployMainnet.s.sol (window 24h, anchor 7 days, deposit cap 250k) on the stand-in pool.
 contract GainClockProof is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -23,10 +23,10 @@ contract GainClockProof is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        address a = tydro.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        address a = lender.list(address(usd), 0.034e18, 0.05e18, 0.3e18, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         oracle.poke(address(usd));
         for (uint256 i; i < 9 * 24; ++i) {
             skip(1 hours);

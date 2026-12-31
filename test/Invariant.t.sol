@@ -10,7 +10,7 @@ contract InvariantTest is Base {
     uint256 public opens;
     uint256 public settles;
 
-    function setUp() public {
+    function setUp() public virtual {
         deployLocal();
         lpDeposit(2_000_000e6);
         targetContract(address(this));
@@ -52,9 +52,9 @@ contract InvariantTest is Base {
         i %= ids.length;
         if (book.position(ids[i]).maturity > block.timestamp) return;
         uint256 due = book.settleValue(ids[i]);
-        uint256 before = usd.balanceOf(alice);
+        uint256 before = _held(alice);
         book.settle(ids[i]);
-        assertEq(usd.balanceOf(alice) - before, due); // the preview is the payout
+        assertApproxEqAbs(_held(alice) - before, due, _slack()); // the preview is the payout
         _drop(i);
         ++settles;
     }
@@ -91,6 +91,14 @@ contract InvariantTest is Base {
         if (have == 0 || at > block.timestamp) return;
         vm.prank(bob);
         try vault.claimWithdraw(bound(s, 1, have), 0) {} catch {}
+    }
+
+    function _held(address who) internal view virtual returns (uint256) {
+        return usd.balanceOf(who);
+    }
+
+    function _slack() internal pure virtual returns (uint256) {
+        return 0;
     }
 
     function _drop(uint256 i) internal {

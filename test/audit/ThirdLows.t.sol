@@ -9,12 +9,12 @@ import {ParityVault} from "../../src/ParityVault.sol";
 import {ParityOrders} from "../../src/ParityOrders.sol";
 import {ParityTimelock} from "../../src/ParityTimelock.sol";
 import {PositionRenderer} from "../../src/PositionRenderer.sol";
-import {ITydroPool} from "../../src/interfaces/ITydroPool.sol";
-import {TestTydro, TestStable} from "../../src/testnet/TestTydro.sol";
+import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
+import {TestPool, TestStable} from "../../src/testnet/TestPool.sol";
 
 /// Findings 3 to 12 of the third outside audit, with the mainnet settings and rates set by hand.
 contract AuditThirdLowsTest is Test {
-    TestTydro tydro;
+    TestPool lender;
     TestStable usd;
     RateOracle oracle;
     ParityBook book;
@@ -38,10 +38,10 @@ contract AuditThirdLowsTest is Test {
 
     function setUp() public {
         vm.warp(1_798_600_000);
-        tydro = new TestTydro();
-        usd = new TestStable("Test USD", "tUSD", address(tydro));
-        aTok = tydro.list(address(usd), uint64(S), uint64(B), 0, 0);
-        oracle = new RateOracle(tydro, 24 hours, 7);
+        lender = new TestPool();
+        usd = new TestStable("Test USD", "tUSD", address(lender));
+        aTok = lender.list(address(usd), uint64(S), uint64(B), 0, 0);
+        oracle = new RateOracle(lender, 24 hours, 7);
         renderer = new PositionRenderer();
         book = make(gov);
         vault = book.vault();
@@ -67,10 +67,10 @@ contract AuditThirdLowsTest is Test {
     }
 
     function spot(uint256 s, uint256 b) internal {
-        ITydroPool.ReserveData memory d = tydro.getReserveData(address(usd));
+        ILendingPool.ReserveData memory d = lender.getReserveData(address(usd));
         d.currentLiquidityRate = uint128(s * 1e9);
         d.currentVariableBorrowRate = uint128(b * 1e9);
-        vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveData, (address(usd))), abi.encode(d));
+        vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveData, (address(usd))), abi.encode(d));
     }
 
     /// Hold rates for a while, rolling the book every `every` seconds (0: nobody calls anything).
@@ -82,8 +82,8 @@ contract AuditThirdLowsTest is Test {
             done += step;
             sx += sx * s / 1e18 * step / 365 days;
             bx += bx * b / 1e18 * step / 365 days;
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
-            vm.mockCall(address(tydro), abi.encodeCall(ITydroPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedIncome, (address(usd))), abi.encode(sx));
+            vm.mockCall(address(lender), abi.encodeCall(ILendingPool.getReserveNormalizedVariableDebt, (address(usd))), abi.encode(bx));
             if (every != 0) book.roll();
         }
     }

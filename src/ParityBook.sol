@@ -18,12 +18,12 @@ interface IRenderer {
     function tokenURI(ParityBook book, uint256 id) external view returns (string memory);
 }
 
-/// @title  Parity: fixed rates on Tydro
-/// @notice Three positions, one idea. LOCK: pay a fixed rate up front, receive Tydro's floating borrow rate.
+/// @title  Parity: fixed rates on Morpho
+/// @notice Three positions, one idea. LOCK: pay a fixed rate up front, receive Morpho's floating borrow rate.
 ///         CAP: pay a premium up front, receive the floating borrow rate above a strike. EARN: deposit, receive a
 ///         fixed rate. All of them are paid for in full when they open, and the vault sets aside the largest amount it
 ///         could owe on each. So there is no margin, no liquidation and no price feed, and every payout is covered.
-/// @dev    Payouts do not follow Tydro's borrow index itself but a meter that copies it and never grows by more than one
+/// @dev    Payouts do not follow Morpho's borrow index itself but a meter that copies it and never grows by more than one
 ///         day's part of `ceiling` in a day. It moves in steps from one recorded midnight to the next, so nobody's calls can
 ///         change it. Because of the limit no position can ever owe more than its own `maxPayout`, and positions can be
 ///         counted together without one hiding what another is owed.
@@ -42,12 +42,12 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         uint64 feeRate; // yearly fee on the notional
         uint64 feeShare; // part of the fee that goes to the fee sink; the rest stays with depositors
         uint64 vol; // yearly standard deviation of the rate, prices caps
-        uint64 ceiling; // Tydro's rate counts up to this much a year. Fixed at deploy
+        uint64 ceiling; // Morpho's rate counts up to this much a year. Fixed at deploy
         uint64 maxUtil; // share of depositor money that may stand behind positions
-        uint64 maxEarn; // no fixed deposit pays more than this, whatever Tydro's rate says
+        uint64 maxEarn; // no fixed deposit pays more than this, whatever Morpho's rate says
         uint64 minBorrow; // locks and caps are never priced as if the borrow rate were below this
         // Most that may be open at once, by kind, so filling one never blocks the others. Keep each well below the cash
-        // that sits idle in Tydro's market, or holding the rate up until maturity could pay for itself.
+        // that sits idle in Morpho's market, or holding the rate up until maturity could pay for itself.
         uint128 maxLock;
         uint128 maxDeposit;
         uint128 maxCap;
@@ -124,7 +124,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     RateOracle public immutable oracle;
     ParityVault public immutable vault;
     uint256 public immutable minNotional;
-    /// @notice Most of Tydro's yearly rate that ever counts for a payout.
+    /// @notice Most of Morpho's yearly rate that ever counts for a payout.
     uint256 public immutable ceiling;
     /// @notice Owns the settings. Meant to be a timelock.
     address public immutable governor;
@@ -166,7 +166,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     error CostTooHigh(uint256 cost);
     error VaultFull();
     error NoRate();
-    error TydroFull();
+    error PoolFull();
     error NotHolder();
     error Matured();
     error NotMatured();
@@ -177,7 +177,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
 
     constructor(
         IERC20Metadata asset_,
-        IERC20 aToken_,
+        IERC20 receipt_,
         RateOracle oracle_,
         uint256 depositCap,
         address governor_,
@@ -188,7 +188,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     ) ERC721(string.concat("Parity ", asset_.symbol(), " Positions"), string.concat("PARITY-", asset_.symbol())) {
         asset = asset_;
         oracle = oracle_;
-        vault = new ParityVault(asset_, aToken_, oracle_.pool(), IBook(address(this)), depositCap, Math.min(uint256(params_.maxUtil) * 5 / 4, WAD), oracle_.anchorDays() * 12 hours);
+        vault = new ParityVault(asset_, receipt_, oracle_.pool(), IBook(address(this)), depositCap, Math.min(uint256(params_.maxUtil) * 5 / 4, WAD), oracle_.anchorDays() * 12 hours);
         governor = governor_;
         guardian = guardian_;
         feeSink = feeSink_;
@@ -249,7 +249,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             uint256 x = _mostGrowth(q.maturity);
             q.maxPayout = notional.mulDiv(x - strike * t / YEAR, WAD);
             uint256 top = x * YEAR / t;
-            // Tydro's debt compounds, so a flat rate charges more than rate times time. The price has to include that.
+            // Morpho's debt compounds, so a flat rate charges more than rate times time. The price has to include that.
             x = borrowHigh * t / YEAR;
             borrowHigh = borrowHigh.mulDiv(WAD + x / 2 + x * x / (6 * WAD), WAD, Math.Rounding.Ceil);
             uint256 fair = _expected(borrowHigh, int256(strike), int256(top), RateMath.scale(p.vol, t));
@@ -319,7 +319,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             revert MarketFull();
         }
         // Bits 57 and 60 of Aave's reserve settings: frozen and paused.
-        if (oracle.pool().getReserveData(address(asset)).configuration & (1 << 57 | 1 << 60) != 0) revert TydroFull();
+        if (oracle.pool().getReserveData(address(asset)).configuration & (1 << 57 | 1 << 60) != 0) revert PoolFull();
 
         uint256 sinkFee = q.fee.mulDiv(params.feeShare, WAD);
         Position memory p = Position({
@@ -344,8 +344,8 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         asset.safeTransferFrom(msg.sender, address(vault), q.cost);
         if (kind != Kind.EARN) vault.pay(feeSink, sinkFee);
         vault.invest();
-        // A fixed deposit is paid for by what Tydro pays the vault. If Tydro is not taking deposits, do not sell one.
-        if (kind == Kind.EARN && asset.balanceOf(address(vault)) != 0) revert TydroFull();
+        // A fixed deposit is paid for by what Morpho pays the vault. If Morpho is not taking deposits, do not sell one.
+        if (kind == Kind.EARN && asset.balanceOf(address(vault)) != 0) revert PoolFull();
         if (vault.grossAssets() + ROUNDING < reserved) revert VaultFull();
         _mint(to, id);
         emit Opened(id, to, kind, notional, q.rate, strike, q.maturity, q.cost);
@@ -360,7 +360,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
 
     /// @notice What the vault pays to take a position back before maturity: what has built up so far, plus a value for
     ///         the time left that is never better than on the day it opened. Gains from rates moving since then are paid
-    ///         at maturity, from what Tydro really charged, and never from a price that someone could have pushed.
+    ///         at maturity, from what Morpho really charged, and never from a price that someone could have pushed.
     function closeValue(uint256 id) public view returns (uint256 value) {
         Position memory p = _positions[id];
         _requireOwned(id);

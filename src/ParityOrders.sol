@@ -88,7 +88,7 @@ contract ParityOrders is ReentrancyGuardTransient {
         emit Filled(id, o.maker, positionId, q.rate, q.cost);
     }
 
-    /// @dev Whoever fills an order picks the moment, and Tydro's rate right now can be moved for the length of one transaction.
+    /// @dev Whoever fills an order picks the moment, and Morpho's rate right now can be moved for the length of one transaction.
     ///      So an order waits while that rate is over 5% worse for its maker than both averages.
     function _checkRate(RateOracle oracle, address asset, ParityBook.Kind kind) internal view {
         (uint256 supplyNow, uint256 borrowNow) = oracle.spot(asset);

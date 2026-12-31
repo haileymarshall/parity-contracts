@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-/// @notice The slice of the Tydro (Aave v3) Pool that Parity uses.
-interface ITydroPool {
+/// @notice What Parity needs from a lending market, in the shape of Aave v3's Pool. `MorphoPool` answers it for one Morpho market.
+interface ILendingPool {
     struct ReserveData {
         uint256 configuration;
         uint128 liquidityIndex;
