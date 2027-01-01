@@ -26,12 +26,6 @@ contract RateOracle {
         uint256 growth; // index a second, in WAD
     }
 
-    /// @dev What Morpho's indexes are multiplied by, in RAY. Goes up when one of them falls, by as much as it fell, so that growth
-    ///      after the fall counts from the first second.
-    struct Lift {
-        uint256 supply;
-        uint256 borrow;
-    }
 
     uint256 internal constant RAY = 1e27;
     uint256 internal constant SLOTS = 128;
@@ -58,7 +52,10 @@ contract RateOracle {
     /// @dev Only while `catchUp` is part of the way through a silence: the pace before it, so that the later days are fixed just
     ///      as one `poke` would have fixed them.
     mapping(address asset => Pace) internal _pace;
-    mapping(address asset => Lift) internal _lift;
+    /// @dev What Morpho's supply index is multiplied by, in RAY; zero means one. Goes up when that index falls, by as much as it
+    ///      fell, so that the supply rate can be read again right after a loan was written off. There is none for the borrow index,
+    ///      because payouts follow that one: while nothing is borrowed anyone can push it down and back up for nothing.
+    mapping(address asset => uint256) internal _lift;
 
     event Observed(address indexed asset, uint256 supplyIndex, uint256 borrowIndex);
 
@@ -192,37 +189,35 @@ contract RateOracle {
 
     /// @notice The indexes now, never below the last reading. Morpho's supply index falls when it writes off a loan, rounding can take
     ///         a hair off the borrow index, and that one starts again from one when every loan has been paid back. A rate below
-    ///         zero means nothing here, and must not stop anyone from closing or withdrawing. So a fall counts as standing still,
-    ///         and what comes after it as growth. What the vault's money is worth does not come from here, so a loss shows there at
-    ///         once.
+    ///         zero means nothing here, and must not stop anyone from closing or withdrawing. So a fall counts as standing still.
+    ///         The borrow index then waits until Morpho's has passed its old height. The supply index goes on growing from the first
+    ///         `poke` after the fall. What the vault's money is worth does not come from here, so a loss shows there at once.
     function current(address asset) public view returns (uint256 supplyIndex, uint256 borrowIndex) {
         (supplyIndex, borrowIndex,) = _lifted(asset);
     }
 
-    function _lifted(address asset) internal view returns (uint256 s, uint256 b, Lift memory lift) {
+    function _lifted(address asset) internal view returns (uint256 s, uint256 b, uint256 lift) {
         lift = _lift[asset];
-        if (lift.supply == 0) lift = Lift(RAY, RAY);
-        s = pool.getReserveNormalizedIncome(asset);
-        b = pool.getReserveNormalizedVariableDebt(asset);
+        if (lift == 0) lift = RAY;
+        uint256 raw = pool.getReserveNormalizedIncome(asset);
+        // Readings are kept in 104 bits. An index that reaches that, 20,000 times where it began, stands still from there.
+        s = Math.min(Math.mulDiv(raw, lift, RAY), type(uint104).max);
+        b = Math.min(pool.getReserveNormalizedVariableDebt(asset), type(uint104).max);
         uint256 n = count[asset];
         if (n == 0) return (s, b, lift);
         Observation memory last = _ring[asset][(n - 1) % SLOTS];
-        (s, lift.supply) = _raise(s, lift.supply, last.supplyIndex);
-        (b, lift.borrow) = _raise(b, lift.borrow, last.borrowIndex);
-    }
-
-    function _raise(uint256 raw, uint256 lift, uint256 last) internal pure returns (uint256, uint256) {
-        uint256 value = Math.mulDiv(raw, lift, RAY);
-        if (value >= last) return (value, lift);
-        return (last, Math.mulDiv(last, RAY, Math.max(raw, 1), Math.Rounding.Ceil));
+        if (b < last.borrowIndex) b = last.borrowIndex;
+        if (s < last.supplyIndex) {
+            s = last.supplyIndex;
+            lift = Math.mulDiv(s, RAY, Math.max(raw, 1), Math.Rounding.Ceil);
+        }
     }
 
     /// @dev `current`, and remember a fall.
     function _read(address asset) internal returns (uint256 s, uint256 b) {
-        Lift memory lift;
+        uint256 lift;
         (s, b, lift) = _lifted(asset);
-        Lift storage old = _lift[asset];
-        if (old.supply != lift.supply || old.borrow != lift.borrow) _lift[asset] = lift;
+        if (lift != RAY && lift != _lift[asset]) _lift[asset] = lift;
     }
 
     /// @notice Time-averaged yearly rates over at least `window`. After a quiet spell it reaches back to the last reading
@@ -253,11 +248,15 @@ contract RateOracle {
         borrowRate = r.currentVariableBorrowRate / 1e9;
     }
 
-    /// @notice Whether nothing may open right now, because someone could be moving the rate for the length of one call. Closing,
+    /// @notice Whether nothing may open right now: someone could be moving the rate for the length of one call, or Morpho's borrow
+    ///         index started again and has not reached its old height, so that a lock would pay nothing for a while. Closing,
     ///         settling and withdrawing never ask.
-    /// @dev    Bits 57 and 60 of Aave's reserve settings: frozen and paused. `MorphoPool` sets the first.
+    /// @dev    Bits 57 and 60 of Aave's reserve settings: frozen and paused. `MorphoPool` sets the first. A millionth is far more than
+    ///         rounding takes.
     function frozen(address asset) external view returns (bool) {
-        return pool.getReserveData(asset).configuration & (1 << 57 | 1 << 60) != 0;
+        if (pool.getReserveData(asset).configuration & (1 << 57 | 1 << 60) != 0) return true;
+        (, uint256 borrowIndex) = current(asset);
+        return pool.getReserveNormalizedVariableDebt(asset) < borrowIndex - borrowIndex / 1e6;
     }
 
     /// @notice Averages since midnight `anchorDays` ago. Slow to move, so a push that lasts hours barely shows here.

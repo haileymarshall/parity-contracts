@@ -258,8 +258,9 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
             (q.utilization, spread) = _spread(p.width, q.maxPayout.saturatingSub(paid));
             q.rate = fair + spread + p.feeRate;
             q.cost = notional.mulDiv(q.rate * t, WAD * YEAR, Math.Rounding.Ceil);
-            // Never sell what cannot pay back what it costs.
-            if (q.cost > q.maxPayout) revert NoRate();
+            // Never sell what cannot pay back what it costs. Today's allowance may not have been used yet, and the meter can catch
+            // up at once: with that on top of the whole price, no more than `maxPayout` is ever counted as owed.
+            if (q.cost + notional.mulDiv(ceiling * (block.timestamp % 1 days), WAD * YEAR, Math.Rounding.Ceil) > q.maxPayout) revert NoRate();
         }
     }
 
@@ -315,9 +316,9 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         if (kind == Kind.EARN ? q.rate < limitRate : q.rate > limitRate) revert RateMoved(q.rate);
         if (q.cost > maxCost) revert CostTooHigh(q.cost);
         if (q.maxPayout < minPayout) revert PayoutTooLow(q.maxPayout);
-        if (openNotional[kind] + notional > (kind == Kind.LOCK ? params.maxLock : kind == Kind.EARN ? params.maxDeposit : params.maxCap)) {
-            revert MarketFull();
-        }
+        // Fixed deposits also stay below twice what backs them, or one of them could keep most of depositors' money from leaving.
+        uint256 most = kind == Kind.LOCK ? params.maxLock : kind == Kind.EARN ? Math.min(params.maxDeposit, 2 * vault.backing()) : params.maxCap;
+        if (openNotional[kind] + notional > most) revert MarketFull();
         if (oracle.frozen(address(asset))) revert PoolFull();
 
         uint256 sinkFee = q.fee.mulDiv(params.feeShare, WAD);
@@ -668,7 +669,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         emit FeeSinkSet(f);
     }
 
-    /// @notice A pause stands for at least 48 hours, so lifting it cannot have been announced before it began.
+    /// @notice A pause stands for at least 48 hours, also when lifting it was announced before it began.
     function setPaused(bool p) external {
         if (msg.sender != governor && !(p && msg.sender == guardian)) revert OnlyGovernor();
         if (!p && block.timestamp < _pausedAt + 48 hours) revert Paused();

@@ -23,7 +23,8 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
   the same sums as Morpho.
 - `RateOracle.current` never returns less than the last reading. Aave's indexes only grow. Morpho's supply index falls when it
   writes off a loan, rounding can take a hair off the borrow index, and that one starts again from one when every loan is paid
-  back. A fall counts as standing still, and growth after it counts from the first second.
+  back. A fall counts as standing still. The supply rate is measured again from the first `poke` after it. The borrow index, which
+  decides payouts, waits until Morpho's has passed its old height, and nothing opens until then.
 - Nothing opens in a second in which someone already used the Morpho market, and prices also look at the last hour or two. Morpho
   lends its cash for the length of one call for free, which would otherwise let a buyer hide a jump of the rate.
 - Payouts give what there is and keep the rest owed. Only the one who is paid can choose a deposit in Morpho instead of USDG.
@@ -34,7 +35,10 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
 - Names and comments. The rest of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
 
 The fifth audit looked at this version and found 3 medium, 5 low and 4 info issues. All are fixed or listed below, with tests in
-`test/audit/`: `FifthMorpho`, `HeldPayout` and `PaceCast`.
+`test/audit/`: `FifthMorpho`, `HeldPayout` and `PaceCast`. The sixth checked those fixes and found 2 high, 1 medium, 2 low and 3 info
+issues, both high ones in a part the fifth had led to, which is gone again. Tests: `SixthMorpho` and `WaitingCap`. Our own random
+tests then found that a lock sold for almost all it can pay was counted as up to 0.06% of its size more than that; such a lock is no
+longer sold. These last fixes have not been audited.
 
 ## How a position works
 
@@ -85,7 +89,10 @@ Doing it in parts gives every day the same index as doing it at once.
   when it sees one, if it has the guardian's key.
 - **A depositor whose withdrawal is ready can leave just before a write-off.** A loan under water can be seen beforehand, and whoever
   closes it picks the moment. Those who stay then carry the whole loss. `COVER` keeps them from being left with too little.
-- **About one second in twenty nothing can open**, because someone else used the market in it. Someone who pays for a transaction every
+- **If every loan is paid back, Morpho starts its borrow index again from one.** Locks and caps that are open then pay nothing for what
+  comes after until it passes its old height, and no new ones are sold meanwhile. This takes all 350M being paid back.
+- **About one second in twenty nothing can open**, because someone else used the market in it, and only one position or order can open a
+  second, because opening one uses it too. Someone who pays for a transaction every
   second can keep new positions from opening. Closing, settling and withdrawing never wait.
 - **For the first hour or so after a jump of Morpho's rate**, someone with millions of their own, not borrowed for one call, can push it
   back for a second and open at the averages from before. The size limits bound that.
@@ -105,6 +112,9 @@ Doing it in parts gives every day the same index as doing it at once.
 - **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
   carry every loss up to the second they claim, losses from rates build up slowly, and money that is waiting does not count when new
   positions are priced or limited.
+- **Who asked to leave can only stay after all once the day is over, and only if there is still room.** Money that waits does not count
+  towards the vault's limit, so others may have taken the place.
+- **Fixed deposits can never be more than twice the money that backs them**, so that `COVER` holds back at most about a fifth of it.
 - **Asking to leave can raise the price of new positions**, and staying after all does not undo that for some days. Buyers are
   protected by the limits they set, depositors who stay by the higher price.
 - **An order waits while Morpho's rate is over 5% worse for its maker than its averages**, so that whoever fills it cannot push it.

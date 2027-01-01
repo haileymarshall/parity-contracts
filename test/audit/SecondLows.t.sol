@@ -91,6 +91,10 @@ contract AuditSecondLowsTest is Base {
         ParityBook.Quote memory b = book.quote(LOCK, 30 days, 10_000e6, 0);
         assertGt(b.cost, a.cost);
         assertGt(b.utilization, a.utilization * 9);
+        vm.expectRevert(ParityVault.NotReadyYet.selector);
+        vault.cancelWithdraw();
+        skip(1 days);
+        b = book.quote(LOCK, 30 days, 10_000e6, 0);
         vault.cancelWithdraw();
         vm.stopPrank();
         assertApproxEqAbs(book.quote(LOCK, 30 days, 10_000e6, 0).cost, b.cost, 1);
@@ -136,6 +140,7 @@ contract AuditSecondLowsTest is Base {
         vault.deposit(1_000e6, address(vault), 0);
         vault.transfer(bob, 1);
         vault.requestWithdraw(100);
+        skip(1 days);
         vault.cancelWithdraw();
         vm.stopPrank();
     }
@@ -236,6 +241,25 @@ contract AuditSecondLowsTest is Base {
             book.roll();
             _check();
         }
+    }
+
+    /// Found by the test above: a lock sold for almost all it can pay counted as 0.2% more than that for a few days.
+    function test_aPriceNextToTheCeilingStaysBelowIt() public {
+        uint256[6] memory r;
+        uint256[6] memory n;
+        r[0] = 39152415672256525622839329031660507507579300994404002212;
+        r[1] = 616706785965;
+        r[2] = 5849728011607758190213231664424785358204210443638918725;
+        r[3] = 4598605655561768500542552596849620851016709350517499508047560657472229;
+        r[4] = 10873;
+        r[5] = 113520696035932629793313459665;
+        n[0] = 4876400485842767284972949693260623311129969493339231927433818753;
+        n[1] = 50287388736820977658821695680788303644201430110;
+        n[2] = 98284884435047490946617159448862192144091031796500635256435373101204;
+        n[3] = 188835483761826944267302647432231151581177835160342374903250357125197;
+        n[4] = 11812671998059924682164198392641728598045861075481309830237574752;
+        n[5] = 85290783;
+        this.testFuzz_owedIsTheSumOfItsParts(r, n, 69651417709882613560414);
     }
 
     function _check() internal {

@@ -202,9 +202,9 @@ contract FifthMorphoTest is RealMorpho {
         uint256 util = book.quote(EARN, 30 days, 200_000e6, 0).utilization;
         assertLt(util, 0.4e18); // the rate risk alone would allow it
         vm.prank(alice);
-        vm.expectRevert(ParityBook.VaultFull.selector);
+        vm.expectRevert(ParityBook.MarketFull.selector);
         book.open(EARN, 30 days, 200_000e6, 0, 0, type(uint256).max, 0, alice);
-        openAs(alice, EARN, 30 days, 100_000e6, 0);
+        openAs(alice, EARN, 30 days, 25_000e6, 0);
     }
 
     // ------------------------------------------------------------------ 4: others cannot choose receipts for you
@@ -270,28 +270,6 @@ contract FifthMorphoTest is RealMorpho {
         assertLt(abi.decode(answer, (uint256)), value + 200_000e6 / 1000);
     }
 
-    /// Every loan is paid back and Morpho starts its borrow index again from one. The meter goes on with what new loans cost.
-    function test_meterGoesOnAfterAllLoansArePaidBack() public {
-        _hours(24 * 30);
-        uint256 meter = book.meterNow();
-        uint256 raw = pool.getReserveNormalizedVariableDebt(address(usd));
-        assertGt(raw, 1.001e27);
-        (, uint128 shares,) = MORPHO.position(id, borrower);
-        vm.prank(borrower);
-        MORPHO.repay(mp, 0, shares, borrower, "");
-        assertLt(pool.getReserveNormalizedVariableDebt(address(usd)), raw);
-        skip(1);
-        book.roll();
-        assertGe(book.meterNow(), meter);
-        vm.prank(borrower);
-        MORPHO.borrow(mp, 300_000_000e6, 0, borrower, borrower);
-        meter = book.meterNow();
-        uint256 before = pool.getReserveNormalizedVariableDebt(address(usd));
-        _hours(24 * 5);
-        uint256 real = pool.getReserveNormalizedVariableDebt(address(usd)) * 1e18 / before;
-        assertApproxEqAbs(book.meterNow() * 1e18 / meter, real, 1e9);
-    }
-
     /// Small falls from rounding, again and again, add nothing to the meter.
     function test_fallsAddNothing() public {
         MORPHO.accrueInterest(mp);
@@ -305,7 +283,9 @@ contract FifthMorphoTest is RealMorpho {
             oracle.poke(address(usd));
         }
         skip(1 hours);
-        assertApproxEqRel(book.meterNow(), without, 100);
+        // What the falls took is missing, a few parts in a million million, and nothing was added.
+        assertLe(book.meterNow(), without);
+        assertApproxEqRel(book.meterNow(), without, 1e7);
     }
 
     // ------------------------------------------------------------------ 8: a pause stands for 48 hours

@@ -41,7 +41,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     IERC20 public immutable receipt;
     ILendingPool public immutable pool;
     IBook public immutable book;
-    /// @notice Most the vault takes from depositors. Fixed at deploy.
+    /// @notice Most the vault takes from depositors, not counting what waits to leave. Fixed at deploy.
     uint256 public immutable depositCap;
     /// @notice Nobody can withdraw past the point where this share of the money that stays stands behind positions.
     ///         Fixed at deploy, a little above the level where new positions are refused. Without it, someone could make the
@@ -220,15 +220,21 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         book.roll();
         uint256 total = totalAssets();
         // Every share is worthless until positions end, or less is here than positions may be owed: a newcomer would hand their money
-        // to whoever is owed it.
-        if ((total == 0 && totalSupply() != 0) || _held() + DUST < totalOwed + book.reserved()) revert FundsReserved();
-        if (total + assets > depositCap) revert CapReached();
+        // to whoever is owed it. When nothing is owed, worthless shares are only dust someone left behind.
+        uint256 due = totalOwed + book.reserved();
+        if (due > DUST && ((total == 0 && totalSupply() != 0) || _held() + DUST < due)) revert FundsReserved();
+        _checkCap(assets);
         shares = convertToShares(assets);
         if (shares == 0 || shares < minShares) revert Slippage();
         asset.safeTransferFrom(msg.sender, address(this), assets);
         _mint(receiver, shares);
         _invest();
         emit Deposit(msg.sender, receiver, assets, shares);
+    }
+
+    /// @dev Money that waits to leave does not count: it backs nothing, and would keep others out for as long as it likes.
+    function _checkCap(uint256 more) internal view {
+        if (convertToAssets(totalSupply() - balanceOf(address(this))) + more > depositCap) revert CapReached();
     }
 
     /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed. New positions stop
@@ -249,13 +255,16 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         emit WithdrawRequested(msg.sender, shares, r.readyAt);
     }
 
-    /// @notice Stay after all. To new positions the shares are new money again.
+    /// @notice Stay after all, if there is still room. To new positions the shares are new money again. Not before the day is over:
+    ///         asking and staying at once would keep money new for ever, holding a place that others could have used.
     function cancelWithdraw() external nonReentrant {
         uint256 shares = requests[msg.sender].shares;
         if (shares == 0) revert ZeroAmount();
+        if (block.timestamp < requests[msg.sender].readyAt) revert NotReadyYet();
         _oldWaiting -= requests[msg.sender].old;
         delete requests[msg.sender];
         _transfer(address(this), msg.sender, shares);
+        _checkCap(0);
         emit WithdrawCancelled(msg.sender, shares);
     }
 
