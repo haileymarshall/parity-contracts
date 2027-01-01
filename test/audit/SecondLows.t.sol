@@ -5,7 +5,7 @@ import {IERC20, IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extens
 import {Base} from "../Base.sol";
 import {ParityBook, IRenderer} from "../../src/ParityBook.sol";
 import {ParityVault} from "../../src/ParityVault.sol";
-import {ParityToken} from "../../src/ParityToken.sol";
+import {ParityToken} from "../../src/testnet/ParityToken.sol";
 import {ParityTimelock} from "../../src/ParityTimelock.sol";
 import {BurnAuction} from "../../src/BurnAuction.sol";
 import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";
@@ -158,13 +158,13 @@ contract AuditSecondLowsTest is Base {
     function test_14_feesNeverLeaveForNothing() public {
         address[] memory list = new address[](1);
         list[0] = address(usd);
-        BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18, list);
+        BurnAuction a = new BurnAuction(IERC20(address(new ParityToken(alice))), 1_000_000e18, list);
         usd.transfer(address(a), 500e6);
         skip(400 days);
         assertEq(a.price(), 1_000e18);
         vm.expectRevert();
         a.buy(list, address(this), 0, type(uint256).max);
-        ParityToken t = a.token();
+        ParityToken t = ParityToken(address(a.token()));
         vm.startPrank(alice);
         t.approve(address(a), 1_000e18);
         a.buy(list, alice, 0, 1_000e18);

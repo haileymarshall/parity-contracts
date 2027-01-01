@@ -11,7 +11,7 @@ deposit earns, or cap what a loan can cost. Not deployed yet.
 | `ParityVault` | One per market. Holds all the money and supplies it to Morpho. Its depositors take the other side of every position |
 | `ParityOrders` | Limit orders with money in escrow. No owner |
 | `ParityTimelock` | Owns the settings. A change waits 48 hours, which can never be shortened, and at most 30 days. It is void three days later |
-| `ParityToken`, `BurnAuction` | Fixed supply token; protocol fees leave only when someone burns it for them, never for less than 1,000 |
+| `BurnAuction` | Protocol fees leave only when someone burns PARITY for them, never for less than 1,000. The token is launched on its own; the auction takes any plain one and sends it to an address nobody can use |
 | `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
 | `testnet/` | Stand-in for Morpho and free test tokens. Never deployed on mainnet |
 
@@ -29,6 +29,7 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
 - Payouts give what there is and keep the rest owed. Only the one who is paid can choose a deposit in Morpho instead of USDG.
 - Depositors leave a tenth of what belongs to positions behind them (`COVER`), and nothing opens without it.
 - A pause stands for at least 48 hours.
+- The token is no longer part of this. `BurnAuction` is given its address at launch, and burns by sending to `0x…dEaD`.
 - `DeployMainnet.s.sol`: the market, its settings, and a check that the pool's code is ours.
 - Names and comments. The rest of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
 

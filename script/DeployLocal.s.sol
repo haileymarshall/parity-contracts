@@ -8,7 +8,7 @@ import {ParityBook} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
 import {ParityTimelock} from "../src/ParityTimelock.sol";
-import {ParityToken} from "../src/ParityToken.sol";
+import {ParityToken} from "../src/testnet/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
 import {TestPool, TestStable} from "../src/testnet/TestPool.sol";
@@ -37,7 +37,7 @@ contract DeployLocal is Script {
         for (uint256 i; i < 1; ++i) {
             fees[i] = address(new TestStable(names[i], symbols[i], address(lender)));
         }
-        BurnAuction auction = new BurnAuction(token, 1_000_000e18, fees);
+        BurnAuction auction = new BurnAuction(IERC20(address(token)), 1_000_000e18, fees);
         RateOracle oracle = new RateOracle(lender, WINDOW, 0);
         PositionRenderer renderer = new PositionRenderer();
 

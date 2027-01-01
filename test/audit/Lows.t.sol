@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Base} from "../Base.sol";
 import {ParityBook} from "../../src/ParityBook.sol";
-import {ParityToken} from "../../src/ParityToken.sol";
+import {ParityToken} from "../../src/testnet/ParityToken.sol";
 import {BurnAuction} from "../../src/BurnAuction.sol";
 import {RateOracle} from "../../src/RateOracle.sol";
 import {ILendingPool} from "../../src/interfaces/ILendingPool.sol";

@@ -11,6 +11,7 @@ import {ParityBook, IRenderer} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
 import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
+import {ParityToken} from "../src/testnet/ParityToken.sol";
 import {MorphoPool} from "../src/MorphoPool.sol";
 
 /// @dev Runs against the real Morpho on Robinhood Chain: ROBINHOOD_RPC=... forge test --mc ForkTest
@@ -86,6 +87,7 @@ contract ForkTest is Test {
     /// The mainnet script itself, with the settings it will launch with.
     function test_mainnetLaunch() public {
         DeployMainnet d = new DeployMainnet();
+        IERC20Metadata token = IERC20Metadata(address(new ParityToken(address(3))));
         MorphoPool pool = new MorphoPool(Robinhood.MORPHO, Robinhood.MARKET);
         RateOracle oracle = new RateOracle(pool, 24 hours, 7);
         d.check(oracle);
@@ -93,9 +95,9 @@ contract ForkTest is Test {
         vm.expectRevert("not our oracle");
         d.check(other);
         vm.expectRevert("no readings yet");
-        d.deploy(oracle, address(1), address(2), address(3));
+        d.deploy(oracle, address(1), address(2), token);
         oracle.poke(Robinhood.USDG);
-        (ParityBook book, ParityOrders orders,, ParityTimelock lock) = d.deploy(oracle, address(1), address(2), address(3));
+        (ParityBook book, ParityOrders orders,, ParityTimelock lock) = d.deploy(oracle, address(1), address(2), token);
         assertEq(book.governor(), address(lock));
         assertEq(lock.getMinDelay(), 48 hours);
         assertTrue(orders.isBook(address(book)));

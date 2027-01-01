@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {ParityToken} from "../ParityToken.sol";
+import {ParityToken} from "./ParityToken.sol";
 
 /// @notice TESTNET ONLY. Hands out test PARITY once a day so anyone can try the burn auction.
 contract ParityFaucet {

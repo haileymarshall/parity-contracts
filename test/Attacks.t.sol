@@ -5,7 +5,7 @@ import {Base} from "./Base.sol";
 import {ParityBook} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {RateOracle} from "../src/RateOracle.sol";
-import {ParityToken} from "../src/ParityToken.sol";
+import {ParityToken} from "../src/testnet/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -246,7 +246,7 @@ contract AttacksTest is Base {
     function test_auctionCannotBeResetForFree() public {
         address[] memory fees = new address[](1);
         fees[0] = address(usd);
-        BurnAuction a = new BurnAuction(new ParityToken(alice), 1_000_000e18, fees);
+        BurnAuction a = new BurnAuction(IERC20(address(new ParityToken(alice))), 1_000_000e18, fees);
         skip(4 days);
         uint256 price = a.price();
         vm.startPrank(alice);

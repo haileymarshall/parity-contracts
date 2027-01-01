@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Base} from "./Base.sol";
 import {ParityBook} from "../src/ParityBook.sol";
 import {ParityVault} from "../src/ParityVault.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
-import {ParityToken} from "../src/ParityToken.sol";
+import {ParityToken} from "../src/testnet/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {RateMath} from "../src/libraries/RateMath.sol";
@@ -308,7 +309,7 @@ contract ParityTest is Base {
         ParityToken t = new ParityToken(alice);
         address[] memory fees = new address[](1);
         fees[0] = address(usd);
-        BurnAuction a = new BurnAuction(t, 1_000_000e18, fees);
+        BurnAuction a = new BurnAuction(IERC20(address(t)), 1_000_000e18, fees);
         usd.transfer(address(a), 500e6);
         address[] memory list = new address[](1);
         list[0] = address(usd);
@@ -318,10 +319,9 @@ contract ParityTest is Base {
         a.buy(list, alice, 0, 1e18);
         skip(2 days + 12 hours);
         uint256 p = a.price();
-        uint256 supply = t.totalSupply();
         uint256 before = usd.balanceOf(alice);
         a.buy(list, alice, 0, p);
-        assertEq(supply - t.totalSupply(), p);
+        assertEq(t.balanceOf(a.BURNED()), p);
         assertEq(usd.balanceOf(alice) - before, 500e6);
         assertEq(a.startPrice(), p * 2);
         vm.expectRevert(BurnAuction.EpochMoved.selector);

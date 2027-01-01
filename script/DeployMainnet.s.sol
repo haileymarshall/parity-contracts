@@ -7,7 +7,6 @@ import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook} from "../src/ParityBook.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
 import {ParityTimelock} from "../src/ParityTimelock.sol";
-import {ParityToken} from "../src/ParityToken.sol";
 import {BurnAuction} from "../src/BurnAuction.sol";
 import {PositionRenderer} from "../src/PositionRenderer.sol";
 import {MorphoPool} from "../src/MorphoPool.sol";
@@ -60,7 +59,7 @@ contract DeployMainnet is Script {
     function run() external {
         address admin = vm.envAddress("ADMIN"); // proposes changes, 48 hours ahead. Should be a multisig
         address guardian = vm.envAddress("GUARDIAN"); // can stop new positions
-        address treasury = vm.envAddress("TREASURY"); // receives the one billion PARITY
+        IERC20Metadata token = IERC20Metadata(vm.envAddress("TOKEN")); // launched on its own, before this
         RateOracle oracle = RateOracle(vm.envAddress("ORACLE"));
         check(oracle);
         uint256 first = vm.envUint("ORACLE_DAY"); // day number of its first reading
@@ -70,7 +69,7 @@ contract DeployMainnet is Script {
         bool right = first < today ? next != 0 : first == today && oracle.lastObservation(Robinhood.USDG).time >= today * 1 days;
         require(before == 0 && right, "wrong ORACLE_DAY");
         vm.startBroadcast();
-        (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, treasury);
+        (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, token);
         vm.stopBroadcast();
 
         string memory j = "d";
@@ -103,7 +102,7 @@ contract DeployMainnet is Script {
         require(address(oracle).codehash == address(new RateOracle(ILendingPool(pool), 24 hours, 7)).codehash, "not our oracle");
     }
 
-    function deploy(RateOracle oracle, address admin, address guardian, address treasury)
+    function deploy(RateOracle oracle, address admin, address guardian, IERC20Metadata token)
         public
         returns (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock)
     {
@@ -114,12 +113,14 @@ contract DeployMainnet is Script {
         address receipt = address(oracle.pool());
         require(IERC20Metadata(Robinhood.USDG).decimals() == 6, "decimals");
 
-        require(admin != address(0) && guardian != address(0) && treasury != address(0), "missing address");
+        require(admin != address(0) && guardian != address(0), "missing address");
+        // The auction's prices, from 1,000 to a million to start with, are meant for about a billion tokens.
+        require(token.decimals() == 18 && token.totalSupply() >= 100_000_000e18 && token.totalSupply() <= 10_000_000_000e18, "odd token");
 
         timelock = new ParityTimelock(admin);
         address[] memory fees = new address[](1);
         fees[0] = Robinhood.USDG;
-        auction = new BurnAuction(new ParityToken(treasury), 1_000_000e18, fees);
+        auction = new BurnAuction(token, 1_000_000e18, fees);
         book = new ParityBook(
             IERC20Metadata(Robinhood.USDG), IERC20(receipt), oracle, DEPOSIT_CAP, address(timelock), guardian, address(auction), new PositionRenderer(), Robinhood.settings()
         );
