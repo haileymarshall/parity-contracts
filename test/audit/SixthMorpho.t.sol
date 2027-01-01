@@ -16,8 +16,10 @@ contract SixthMorphoTest is RealMorpho {
     function setUp() public {
         deployMarket();
         oracle = new RateOracle(pool, 24 hours, 7);
+        ParityBook.Params memory p = Robinhood.settings();
+        p.maxDeposit = 250_000e6; // the harder case: the governor has raised it
         book = new ParityBook(
-            IERC20Metadata(address(usd)), IERC20(address(pool)), oracle, 250_000e6, gov, guard, sink, IRenderer(new PositionRenderer()), Robinhood.settings()
+            IERC20Metadata(address(usd)), IERC20(address(pool)), oracle, 250_000e6, gov, guard, sink, IRenderer(new PositionRenderer()), p
         );
         vault = book.vault();
         oracle.poke(address(usd));
@@ -142,31 +144,36 @@ contract SixthMorphoTest is RealMorpho {
         }
     }
 
-    // ------------------------------------------------------------------ 3: places held by money that will not stay
+    // ------------------------------------------------------------------ 3: the cap. Simple on purpose, see "Known and accepted"
 
-    function test_askingAndStayingCannotHoldThePlace() public {
+    /// Asking back what came does not make room for more.
+    function test_waitingMoneyStaysUnderTheCap() public {
         vm.startPrank(bob);
-        vault.deposit(250_000e6, bob, 0);
+        vault.deposit(150_000e6, bob, 0);
         vault.requestWithdraw(vault.balanceOf(bob));
-        vm.expectRevert(ParityVault.NotReadyYet.selector);
-        vault.cancelWithdraw();
+        vault.deposit(99_999e6, bob, 0);
+        vault.requestWithdraw(vault.balanceOf(bob));
+        vm.expectRevert(ParityVault.CapReached.selector);
+        vault.deposit(10e6, bob, 0);
         vm.stopPrank();
-        vm.prank(lp);
-        vault.deposit(200_000e6, lp, 0);
+        assertLe(vault.totalAssets(), 250_000e6);
         skip(1 days);
-        vm.startPrank(bob);
-        vm.expectRevert(ParityVault.CapReached.selector); // others took the place meanwhile
-        vault.cancelWithdraw();
-        uint256 s = vault.balanceOf(address(vault));
-        vault.claimWithdraw(s, 0); // leaving works
-        vm.stopPrank();
+        uint256 all = vault.balanceOf(address(vault));
+        vm.prank(bob);
+        vault.claimWithdraw(all, 0);
+        vm.prank(lp);
+        vault.deposit(249_999e6, lp, 0); // leaving makes the room again
     }
 
-    function test_stayingWorksWhileThereIsRoom() public {
+    /// Interest carries a full vault above its cap. Staying after all still works, at any time.
+    function test_stayingWorksInAFullVault() public {
         vm.startPrank(bob);
-        vault.deposit(100_000e6, bob, 0);
+        vault.deposit(250_000e6, bob, 0);
+        skip(2 days);
         uint256 s = vault.balanceOf(bob);
-        vault.requestWithdraw(s);
+        vault.requestWithdraw(s / 250);
+        vault.cancelWithdraw();
+        vault.requestWithdraw(s / 250);
         skip(1 days);
         vault.cancelWithdraw();
         assertEq(vault.balanceOf(bob), s);

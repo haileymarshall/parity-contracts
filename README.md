@@ -36,9 +36,11 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
 
 The fifth audit looked at this version and found 3 medium, 5 low and 4 info issues. All are fixed or listed below, with tests in
 `test/audit/`: `FifthMorpho`, `HeldPayout` and `PaceCast`. The sixth checked those fixes and found 2 high, 1 medium, 2 low and 3 info
-issues, both high ones in a part the fifth had led to, which is gone again. Tests: `SixthMorpho` and `WaitingCap`. Our own random
+issues, both high ones in a part the fifth had led to, which is gone again. Tests: `SixthMorpho`. Our own random
 tests then found that a lock sold for almost all it can pay was counted as up to 0.06% of its size more than that; such a lock is no
-longer sold. These last fixes have not been audited.
+longer sold. The seventh found 2 medium, 4 low and 1 info issue, in and around those fixes. The deposit cap is a plain one again, fixed
+deposits start with a lower limit, and the rest is fixed or listed below. Tests: `SeventhMorpho`. These last changes have not been
+audited.
 
 ## How a position works
 
@@ -55,7 +57,8 @@ If nobody records a midnight within six hours of it, its index is set cautiously
 would have given. Recording it is one call to `poke`. For positions that go on, days nobody recorded count as if the rate had been
 the same on each of them.
 
-After months without a call, bring the oracle up to date with `catchUp` and the book with `rollTo`, in as many parts as needed.
+After months without a call, bring the oracle up to date with `catchUp` and the book with `rollTo`, in as many parts as needed. A part
+of 300 days takes about 7M gas.
 Doing it in parts gives every day the same index as doing it at once.
 
 ## What must always hold
@@ -89,8 +92,10 @@ Doing it in parts gives every day the same index as doing it at once.
   when it sees one, if it has the guardian's key.
 - **A depositor whose withdrawal is ready can leave just before a write-off.** A loan under water can be seen beforehand, and whoever
   closes it picks the moment. Those who stay then carry the whole loss. `COVER` keeps them from being left with too little.
-- **If every loan is paid back, Morpho starts its borrow index again from one.** Locks and caps that are open then pay nothing for what
-  comes after until it passes its old height, and no new ones are sold meanwhile. This takes all 350M being paid back.
+- **If every loan is ever paid back, this market is over for Parity.** Morpho then starts its borrow index again from one, and while
+  nothing is borrowed anyone can push it far lower for nothing, so it may never pass its old height again. Locks and caps that are open
+  keep what had built up by then and get nothing for the rest of their term, and nothing new opens. Closing, settling and withdrawing
+  go on. It takes all 350M being paid back. The way on is a new deployment.
 - **About one second in twenty nothing can open**, because someone else used the market in it, and only one position or order can open a
   second, because opening one uses it too. Someone who pays for a transaction every
   second can keep new positions from opening. Closing, settling and withdrawing never wait.
@@ -112,9 +117,13 @@ Doing it in parts gives every day the same index as doing it at once.
 - **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
   carry every loss up to the second they claim, losses from rates build up slowly, and money that is waiting does not count when new
   positions are priced or limited.
-- **Who asked to leave can only stay after all once the day is over, and only if there is still room.** Money that waits does not count
-  towards the vault's limit, so others may have taken the place.
-- **Fixed deposits can never be more than twice the money that backs them**, so that `COVER` holds back at most about a fifth of it.
+- **Someone with as much money as the vault's cap can hold all of it** (250,000 at launch), for what it costs to leave that money here, by
+  asking to leave and not going, or by going and coming back. That money backs nothing, so nothing opens and nobody else can deposit
+  meanwhile. Nobody loses anything. Any cap can be filled like this, and rules against it only raised the amount it takes and let the
+  vault grow past its cap. The way on is a new deployment with a higher one.
+- **Fixed deposits can keep depositors from leaving.** When one opens, all of them together are at most twice the money that backs them.
+  After that depositors leave first come, first served, and what `COVER` keeps, a tenth of all fixed deposits, falls on those who are
+  left, for up to 180 days. `maxDeposit` is 100,000 at launch, so that is about 10,000 in all. It should only go up as the vault grows.
 - **Asking to leave can raise the price of new positions**, and staying after all does not undo that for some days. Buyers are
   protected by the limits they set, depositors who stay by the higher price.
 - **An order waits while Morpho's rate is over 5% worse for its maker than its averages**, so that whoever fills it cannot push it.

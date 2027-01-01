@@ -80,9 +80,9 @@ contract InvariantTest is Base {
     }
 
     function doStay(uint256 s) public {
-        (uint128 have, uint40 at,) = vault.requests(bob);
+        (uint128 have,,) = vault.requests(bob);
         vm.startPrank(bob);
-        if (s % 2 == 0 && have != 0 && at <= block.timestamp) vault.cancelWithdraw();
+        if (s % 2 == 0 && have != 0) vault.cancelWithdraw();
         else vault.transfer(lp, bound(s, 0, vault.balanceOf(bob)));
         vm.stopPrank();
     }

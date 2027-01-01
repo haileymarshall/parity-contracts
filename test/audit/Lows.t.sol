@@ -169,7 +169,7 @@ contract AuditLowsTest is Base {
         assertEq(calls, 14);
         while (book.lastDay() < block.timestamp / 1 days) {
             uint256 before = gasleft();
-            book.rollTo(book.lastDay() + 400);
+            book.rollTo(book.lastDay() + 300);
             assertLt(before - gasleft(), 8_000_000);
         }
         for (uint256 d = q.maturity / 1 days; d <= block.timestamp / 1 days; d += 50) {

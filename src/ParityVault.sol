@@ -41,7 +41,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     IERC20 public immutable receipt;
     ILendingPool public immutable pool;
     IBook public immutable book;
-    /// @notice Most the vault takes from depositors, not counting what waits to leave. Fixed at deploy.
+    /// @notice Most the vault takes from depositors, what waits to leave included. Fixed at deploy.
     uint256 public immutable depositCap;
     /// @notice Nobody can withdraw past the point where this share of the money that stays stands behind positions.
     ///         Fixed at deploy, a little above the level where new positions are refused. Without it, someone could make the
@@ -208,7 +208,12 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     /// @notice Shares for a deposit made now. A newcomer pays for gains still to be shared out, so they gain nothing from
     ///         work done before they came. For the first days their shares can be worth slightly less than they paid.
     function convertToShares(uint256 assets) public view returns (uint256) {
-        return assets.mulDiv(totalSupply() + VIRTUAL_SHARES, totalAssets() + pendingGain() + 1);
+        return assets.mulDiv(totalSupply() + VIRTUAL_SHARES, _withPending() + 1);
+    }
+
+    /// @dev What belongs to depositors with the gains still to be shared out. Less than those gains after a loss that ate into them.
+    function _withPending() internal view returns (uint256) {
+        return grossAssets().saturatingSub(book.liabilities());
     }
 
     function convertToAssets(uint256 shares) public view returns (uint256) {
@@ -223,18 +228,13 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         // to whoever is owed it. When nothing is owed, worthless shares are only dust someone left behind.
         uint256 due = totalOwed + book.reserved();
         if (due > DUST && ((total == 0 && totalSupply() != 0) || _held() + DUST < due)) revert FundsReserved();
-        _checkCap(assets);
+        if (total + assets > depositCap) revert CapReached();
         shares = convertToShares(assets);
         if (shares == 0 || shares < minShares) revert Slippage();
         asset.safeTransferFrom(msg.sender, address(this), assets);
         _mint(receiver, shares);
         _invest();
         emit Deposit(msg.sender, receiver, assets, shares);
-    }
-
-    /// @dev Money that waits to leave does not count: it backs nothing, and would keep others out for as long as it likes.
-    function _checkCap(uint256 more) internal view {
-        if (convertToAssets(totalSupply() - balanceOf(address(this))) + more > depositCap) revert CapReached();
     }
 
     /// @notice Start a withdrawal. The shares keep earning, and keep carrying risk, until they are claimed. New positions stop
@@ -255,16 +255,13 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         emit WithdrawRequested(msg.sender, shares, r.readyAt);
     }
 
-    /// @notice Stay after all, if there is still room. To new positions the shares are new money again. Not before the day is over:
-    ///         asking and staying at once would keep money new for ever, holding a place that others could have used.
+    /// @notice Stay after all. To new positions the shares are new money again.
     function cancelWithdraw() external nonReentrant {
         uint256 shares = requests[msg.sender].shares;
         if (shares == 0) revert ZeroAmount();
-        if (block.timestamp < requests[msg.sender].readyAt) revert NotReadyYet();
         _oldWaiting -= requests[msg.sender].old;
         delete requests[msg.sender];
         _transfer(address(this), msg.sender, shares);
-        _checkCap(0);
         emit WithdrawCancelled(msg.sender, shares);
     }
 
@@ -281,7 +278,7 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         r.old -= uint128(old);
         _oldWaiting -= old;
         assets = convertToAssets(shares);
-        uint256 pending = pendingGain();
+        uint256 pending = Math.min(pendingGain(), _withPending());
         if (pending != 0) {
             // When only new money is left there is nobody with an older claim.
             uint256 gain = pending.mulDiv(_settled() + _oldWaiting == 0 ? shares : old, totalSupply());

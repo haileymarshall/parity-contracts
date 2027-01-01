@@ -25,8 +25,10 @@ contract FifthMorphoTest is RealMorpho {
     function setUp() public {
         deployMarket();
         oracle = new RateOracle(pool, 24 hours, 7);
+        ParityBook.Params memory p = Robinhood.settings();
+        p.maxDeposit = 250_000e6; // the harder case: the governor has raised it
         book = new ParityBook(
-            IERC20Metadata(address(usd)), IERC20(address(pool)), oracle, 250_000e6, gov, guard, sink, IRenderer(new PositionRenderer()), Robinhood.settings()
+            IERC20Metadata(address(usd)), IERC20(address(pool)), oracle, 250_000e6, gov, guard, sink, IRenderer(new PositionRenderer()), p
         );
         vault = book.vault();
         oracle.poke(address(usd));

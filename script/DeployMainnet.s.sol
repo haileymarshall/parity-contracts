@@ -33,7 +33,7 @@ library Robinhood {
             maxEarn: 0.045e18,
             minBorrow: 0.04e18,
             maxLock: 500_000e6,
-            maxDeposit: 250_000e6,
+            maxDeposit: 100_000e6, // COVER keeps a tenth of it in the vault, whoever of the depositors is left
             maxCap: 500_000e6
         });
     }

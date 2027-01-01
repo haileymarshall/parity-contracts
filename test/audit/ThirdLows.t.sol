@@ -397,14 +397,13 @@ contract AuditThirdLowsTest is Test {
             vault.backing(); // never underflows
             assertLe(vault.backing(), vault.totalAssets());
         }
-        hold(S, B, 1 days, 0);
         for (uint256 i; i < 3; ++i) {
             vm.startPrank(who[i]);
             (uint128 n,,) = vault.requests(who[i]);
-            if (n != 0) try vault.cancelWithdraw() {} catch {} // others may have taken the place
+            if (n != 0) vault.cancelWithdraw();
             vm.stopPrank();
         }
         hold(S, B, 7 days, 0);
-        assertApproxEqAbs(vault.backing(), vault.convertToAssets(vault.totalSupply() - vault.balanceOf(address(vault))), 1);
+        assertApproxEqAbs(vault.backing(), vault.convertToAssets(vault.totalSupply()), 1);
     }
 }

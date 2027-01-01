@@ -91,10 +91,6 @@ contract AuditSecondLowsTest is Base {
         ParityBook.Quote memory b = book.quote(LOCK, 30 days, 10_000e6, 0);
         assertGt(b.cost, a.cost);
         assertGt(b.utilization, a.utilization * 9);
-        vm.expectRevert(ParityVault.NotReadyYet.selector);
-        vault.cancelWithdraw();
-        skip(1 days);
-        b = book.quote(LOCK, 30 days, 10_000e6, 0);
         vault.cancelWithdraw();
         vm.stopPrank();
         assertApproxEqAbs(book.quote(LOCK, 30 days, 10_000e6, 0).cost, b.cost, 1);
@@ -140,7 +136,6 @@ contract AuditSecondLowsTest is Base {
         vault.deposit(1_000e6, address(vault), 0);
         vault.transfer(bob, 1);
         vault.requestWithdraw(100);
-        skip(1 days);
         vault.cancelWithdraw();
         vm.stopPrank();
     }
