@@ -78,6 +78,7 @@ abstract contract Base is Test {
 
     function openAs(address who, ParityBook.Kind k, uint256 term, uint256 n, uint256 strike)
         internal
+        virtual
         returns (uint256 id, ParityBook.Quote memory q)
     {
         vm.prank(who);

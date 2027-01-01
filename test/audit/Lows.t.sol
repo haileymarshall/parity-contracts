@@ -76,7 +76,8 @@ contract AuditLowsTest is Base {
             book.roll();
         }
         assertEq(vault.exitUtil(), 1e18); // this setup allows leaving down to full cover
-        assertApproxEqAbs(vault.maxWithdrawable(), vault.freeAssets(), 5);
+        // Since the fifth audit a tenth of what belongs to positions stays as well, for loans that Morpho may write off.
+        assertApproxEqAbs(vault.maxWithdrawable() + book.liabilities() / 10, vault.freeAssets(), 5);
     }
 
     function test_7_aFlatRateNeverBeatsTheLock() public {
@@ -113,6 +114,10 @@ contract AuditLowsTest is Base {
         vm.prank(guard);
         vm.expectRevert(ParityBook.OnlyGovernor.selector);
         book.setPaused(false);
+        vm.prank(gov);
+        vm.expectRevert(ParityBook.Paused.selector);
+        book.setPaused(false);
+        skip(48 hours);
         vm.prank(gov);
         book.setPaused(false);
         assertFalse(book.paused());

@@ -117,7 +117,6 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     uint256 internal constant WAD = 1e18;
     uint256 internal constant YEAR = 365 days;
     uint256 internal constant UNIT = 1e36;
-    uint256 internal constant ROUNDING = 2;
     uint256 public constant STRIKES = 5;
 
     IERC20 public immutable asset;
@@ -134,6 +133,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
     IRenderer public renderer;
     Params public params;
     bool public paused;
+    uint40 internal _pausedAt;
 
     uint256 public nextId = 1;
     uint256 public lastDay;
@@ -318,8 +318,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         if (openNotional[kind] + notional > (kind == Kind.LOCK ? params.maxLock : kind == Kind.EARN ? params.maxDeposit : params.maxCap)) {
             revert MarketFull();
         }
-        // Bits 57 and 60 of Aave's reserve settings: frozen and paused.
-        if (oracle.pool().getReserveData(address(asset)).configuration & (1 << 57 | 1 << 60) != 0) revert PoolFull();
+        if (oracle.frozen(address(asset))) revert PoolFull();
 
         uint256 sinkFee = q.fee.mulDiv(params.feeShare, WAD);
         Position memory p = Position({
@@ -346,7 +345,7 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         vault.invest();
         // A fixed deposit is paid for by what Morpho pays the vault. If Morpho is not taking deposits, do not sell one.
         if (kind == Kind.EARN && asset.balanceOf(address(vault)) != 0) revert PoolFull();
-        if (vault.grossAssets() + ROUNDING < reserved) revert VaultFull();
+        if (!vault.covers()) revert VaultFull();
         _mint(to, id);
         emit Opened(id, to, kind, notional, q.rate, strike, q.maturity, q.cost);
     }
@@ -669,8 +668,11 @@ contract ParityBook is ERC721, ReentrancyGuardTransient {
         emit FeeSinkSet(f);
     }
 
+    /// @notice A pause stands for at least 48 hours, so lifting it cannot have been announced before it began.
     function setPaused(bool p) external {
         if (msg.sender != governor && !(p && msg.sender == guardian)) revert OnlyGovernor();
+        if (!p && block.timestamp < _pausedAt + 48 hours) revert Paused();
+        if (p && !paused) _pausedAt = uint40(block.timestamp);
         paused = p;
         emit PausedSet(p);
     }

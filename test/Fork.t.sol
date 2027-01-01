@@ -59,8 +59,10 @@ contract ForkTest is Test {
         bool full = IERC20(asset).balanceOf(address(vault)) != 0;
         console.log(full ? "Morpho is not taking deposits" : "Morpho is taking deposits");
         (uint256 a, ParityBook.Quote memory q) = book.open(ParityBook.Kind.LOCK, 30 days, 100_000e6, 0, 1e18, type(uint256).max, 0, address(5));
+        (, uint256 i0) = oracle.current(asset);
         console.log("30d lock, bp a year:", q.rate / 1e14);
         uint256 e = type(uint256).max;
+        skip(1); // Morpho was used this second
         try book.open(ParityBook.Kind.EARN, 30 days, 5_000e6, 0, 0, type(uint256).max, 0, address(5)) returns (uint256 id, ParityBook.Quote memory qe) {
             e = id;
             assertFalse(full);
@@ -69,7 +71,6 @@ contract ForkTest is Test {
             assertTrue(full);
             console.log("earn refused, as it should be");
         }
-        (, uint256 i0) = oracle.current(asset);
         vm.warp(q.maturity);
         (, uint256 i1) = oracle.current(asset);
         assertApproxEqAbs(book.settle(a), 100_000e6 * (i1 - i0) / i0, 2);
@@ -112,6 +113,7 @@ contract ForkTest is Test {
         }
         for (uint256 k; k < 3; ++k) {
             ParityBook.Kind kind = ParityBook.Kind(k);
+            skip(1); // Morpho was used this second
             (uint256 id, ParityBook.Quote memory q) =
                 book.open(kind, 30 days, 5_000e6, k == 2 ? 0.08e18 : 0, k == 1 ? 0 : 1e18, type(uint256).max, 0, address(5));
             console.log(k == 0 ? "5,000 lock, bp a year:" : k == 1 ? "5,000 earn, bp a year:" : "5,000 cap at 8%, bp a year:", q.rate / 1e14);

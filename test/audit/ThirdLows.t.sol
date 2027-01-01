@@ -144,12 +144,13 @@ contract AuditThirdLowsTest is Test {
         hold(S, B, 9 days, 6 hours);
         uint256 snap = vm.snapshotState();
         ask(eve, s);
+        uint256 waiting = book.quote(LOCK, 180 days, 400_000e6, 0).cost;
+        vm.revertToState(snap); // this does not take back mocked rates, so the part that moves them comes last
+        ask(eve, s);
         hold(S, B, 1 days, 6 hours);
         claim(eve, s);
         uint256 alone = book.quote(LOCK, 180 days, 400_000e6, 0).cost;
-        vm.revertToState(snap);
-        ask(eve, s);
-        assertGe(book.quote(LOCK, 180 days, 400_000e6, 0).cost, alone * 99 / 100);
+        assertGe(waiting, alone * 99 / 100);
     }
 
     // 5: a deposit made this second does not stand in for money that is waiting to leave.

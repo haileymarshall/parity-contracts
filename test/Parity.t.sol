@@ -180,7 +180,10 @@ contract ParityTest is Base {
         (uint256 id, ParityBook.Quote memory q) = openAs(alice, EARN, 7 days, 10_000e6, 0);
         vm.warp(q.maturity);
         vm.mockCallRevert(address(lender), abi.encodeWithSelector(ILendingPool.withdraw.selector), "no cash");
-        book.settle(id);
+        book.settle(id); // by someone else, so it waits for her
+        assertEq(vault.owed(alice), q.maxPayout);
+        vm.prank(alice);
+        vault.payOwed(alice);
         assertApproxEqAbs(vault.receipt().balanceOf(alice), q.maxPayout, 2);
     }
 

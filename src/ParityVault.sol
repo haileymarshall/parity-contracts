@@ -30,7 +30,12 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     /// @notice What the vault gains when someone closes early reaches depositors evenly over this long, so nobody can
     ///         deposit a moment before to take it.
     uint256 public constant GAIN_PERIOD = 7 days;
+    /// @notice Depositors' money that has to stay for every unit that belongs to positions, such as the amount of a fixed
+    ///         deposit, in WAD. All of it is lent out in Morpho, and when Morpho writes off a loan depositors carry the loss on both.
+    uint256 public constant COVER = 0.1e18;
     uint256 internal constant VIRTUAL_SHARES = 1e6;
+    uint256 internal constant ROUNDING = 2;
+    uint256 internal constant DUST = 100; // what many roundings can add up to
 
     IERC20 public immutable asset;
     IERC20 public immutable receipt;
@@ -61,7 +66,8 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
     }
 
     mapping(address => Request) public requests;
-    /// @notice Payouts the token refused to deliver, waiting for `payOwed`. Not part of the vault's money.
+    /// @notice Payouts that could not be made in the asset yet, waiting for `payOwed`: the token refused, Morpho had no cash, or the
+    ///         vault held too little. Not part of the vault's money.
     mapping(address => uint256) public owed;
     uint256 public totalOwed;
     uint256 internal _gain;
@@ -114,7 +120,11 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
 
     /// @notice Everything held, including money owed to position holders.
     function grossAssets() public view returns (uint256) {
-        return (receipt.balanceOf(address(this)) + asset.balanceOf(address(this))).saturatingSub(totalOwed);
+        return _held().saturatingSub(totalOwed);
+    }
+
+    function _held() internal view returns (uint256) {
+        return receipt.balanceOf(address(this)) + asset.balanceOf(address(this));
     }
 
     /// @notice What belongs to depositors: gross assets less everything accrued to position holders, and less recent
@@ -209,8 +219,9 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         if (assets == 0) revert ZeroAmount();
         book.roll();
         uint256 total = totalAssets();
-        // Every share is worthless until positions end: a newcomer would hand their money to whoever is owed it.
-        if (total == 0 && totalSupply() != 0) revert FundsReserved();
+        // Every share is worthless until positions end, or less is here than positions may be owed: a newcomer would hand their money
+        // to whoever is owed it.
+        if ((total == 0 && totalSupply() != 0) || _held() + DUST < totalOwed + book.reserved()) revert FundsReserved();
         if (total + assets > depositCap) revert CapReached();
         shares = convertToShares(assets);
         if (shares == 0 || shares < minShares) revert Slippage();
@@ -273,18 +284,31 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         r.shares -= uint128(shares);
         if (r.shares == 0) delete requests[msg.sender];
         _burn(address(this), shares);
-        _pay(msg.sender, assets);
+        _pay(msg.sender, assets, true);
         emit Withdraw(msg.sender, assets, shares);
     }
 
     /// @notice The most that can leave now without touching money that backs open positions, or leaving those who stay
-    ///         with more risk than `exitUtil` allows.
+    ///         with more risk than `exitUtil` and `COVER` allow.
     function maxWithdrawable() public view returns (uint256) {
-        return Math.min(freeAssets(), totalAssets().saturatingSub(book.atRisk().mulDiv(1e18, exitUtil, Math.Rounding.Ceil)));
+        return Math.min(freeAssets(), totalAssets().saturatingSub(_mustStay()));
     }
 
+    /// @notice Whether positions are covered: their largest payouts by what is here, and their risks by what depositors own.
+    ///         The book asks after every new one.
+    function covers() external view returns (bool) {
+        return grossAssets() + ROUNDING >= book.reserved() && totalAssets() >= _mustStay();
+    }
+
+    /// @dev What depositors must leave here: enough for the rate risk, and for a part of what belongs to positions.
+    function _mustStay() internal view returns (uint256) {
+        return book.atRisk().mulDiv(1e18, exitUtil, Math.Rounding.Ceil) + book.liabilities().mulDiv(COVER, 1e18);
+    }
+
+    /// @dev Anyone can settle a position for its holder, and choose a moment when Morpho has no cash. So this pays in the asset or
+    ///      keeps the money for them.
     function pay(address to, uint256 amount) external onlyBook {
-        _pay(to, amount);
+        _pay(to, amount, false);
     }
 
     /// @notice Supply any waiting cash to Morpho. Anyone may call; it can only move money into the vault's own deposit.
@@ -305,31 +329,36 @@ contract ParityVault is ERC20, ReentrancyGuardTransient {
         }
     }
 
-    /// @notice Try again to deliver a payout the token refused before. Anyone may call.
+    /// @notice Try again to deliver a payout that could not be made before, or as much of it as there is. Anyone may call. When
+    ///         Morpho has no cash, whoever is owed can call it themselves and take the deposit in Morpho instead.
     function payOwed(address to) external nonReentrant {
         uint256 amount = owed[to];
         if (amount == 0) revert ZeroAmount();
         owed[to] = 0;
         totalOwed -= amount;
-        _pay(to, amount);
+        _pay(to, amount, msg.sender == to);
     }
 
-    /// @dev Never reverts because of the recipient: one address the token refuses must not lock up everyone else.
-    function _pay(address to, uint256 amount) internal {
+    /// @dev Never reverts because of the recipient: one address the token refuses must not lock up everyone else. Pays what there is
+    ///      and holds the rest.
+    /// @param receipts Whether a deposit in Morpho will do when it has no cash to give back.
+    function _pay(address to, uint256 amount, bool receipts) internal {
         if (amount == 0) return;
-        uint256 idle = asset.balanceOf(address(this));
-        if (idle < amount) {
-            try pool.withdraw(address(asset), amount - idle, address(this)) {}
-            catch {
-                // Morpho has no cash to give back: pay with the deposit itself. Its new owner can take it out of
-                // the pool as soon as there is cash.
-                if (idle != 0 && !asset.trySafeTransfer(to, idle)) _hold(to, idle);
-                if (receipt.trySafeTransfer(to, amount - idle)) emit PaidInReceipt(to, amount - idle);
-                else _hold(to, amount - idle);
-                return;
+        uint256 cash = Math.min(amount, asset.balanceOf(address(this)));
+        uint256 more = Math.min(amount - cash, receipt.balanceOf(address(this)));
+        if (more != 0) {
+            try pool.withdraw(address(asset), more, address(this)) {
+                cash += more;
+            } catch {
+                // Its new owner can take it out of the pool as soon as there is cash.
+                if (receipts && receipt.trySafeTransfer(to, more)) {
+                    amount -= more;
+                    emit PaidInReceipt(to, more);
+                }
             }
         }
-        if (!asset.trySafeTransfer(to, amount)) _hold(to, amount);
+        if (cash != 0 && asset.trySafeTransfer(to, cash)) amount -= cash;
+        if (amount != 0) _hold(to, amount);
     }
 
     function _hold(address to, uint256 amount) internal {

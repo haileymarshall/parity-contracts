@@ -90,7 +90,8 @@ contract MorphoPoolTest is RealMorpho {
         assertApproxEqRel((s2 - s) * 1e27 / s * 365 days / 1 hours, d.currentLiquidityRate, 0.001e18);
         assertGt(d.currentVariableBorrowRate, 0.03e27);
         assertLt(d.currentVariableBorrowRate, 0.05e27);
-        assertEq(d.configuration, 0);
+        assertEq(d.configuration, 1 << 57); // used this very second
+        assertEq(pool.getReserveData(address(usd)).configuration, 0);
     }
 
     /// Nobody gets more out than they put in, and nobody's money moves when others come and go.
@@ -229,7 +230,7 @@ contract ParityOnMorphoTest is RealMorpho {
         vm.prank(bob);
         (uint256 owed,) = MORPHO.repay(mp, 0, shares, bob, "");
         assertGt(paid, 300e6);
-        assertApproxEqAbs(paid, owed - 100_000e6, 3);
+        assertApproxEqAbs(paid, owed - 100_000e6, 150); // the loan is a second older
     }
 
     function test_allThreeAndOut() public {
@@ -265,12 +266,17 @@ contract ParityOnMorphoTest is RealMorpho {
         assertApproxEqAbs(pool.balanceOf(lp), out, 2);
         vm.prank(bob);
         uint256 got = book.close(b, 0);
+        assertEq(vault.owed(bob), got);
+        vm.prank(bob);
+        vault.payOwed(bob);
         assertApproxEqAbs(pool.balanceOf(bob), got, 2);
         _days(8);
         uint256 due = book.settleValue(a);
         book.settle(a);
+        vm.prank(alice);
+        vault.payOwed(alice);
         assertApproxEqAbs(pool.balanceOf(alice), due, 2);
-        assertEq(vault.totalOwed(), 0);
+        assertEq(vault.totalOwed(), vault.owed(sink));
         refill(20_000_000e6);
         uint256 before = usd.balanceOf(lp);
         vm.prank(lp);

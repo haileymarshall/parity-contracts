@@ -65,7 +65,10 @@ contract DeployMainnet is Script {
         check(oracle);
         uint256 first = vm.envUint("ORACLE_DAY"); // day number of its first reading
         (, uint128 before) = oracle.midnight(Robinhood.USDG, first);
-        require(before == 0 && first <= block.timestamp / 1 days, "wrong ORACLE_DAY");
+        (, uint128 next) = oracle.midnight(Robinhood.USDG, first + 1);
+        uint256 today = block.timestamp / 1 days;
+        bool right = first < today ? next != 0 : first == today && oracle.lastObservation(Robinhood.USDG).time >= today * 1 days;
+        require(before == 0 && right, "wrong ORACLE_DAY");
         vm.startBroadcast();
         (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, treasury);
         vm.stopBroadcast();
@@ -110,6 +113,8 @@ contract DeployMainnet is Script {
         require(oracle.count(Robinhood.USDG) != 0, "no readings yet");
         address receipt = address(oracle.pool());
         require(IERC20Metadata(Robinhood.USDG).decimals() == 6, "decimals");
+
+        require(admin != address(0) && guardian != address(0) && treasury != address(0), "missing address");
 
         timelock = new ParityTimelock(admin);
         address[] memory fees = new address[](1);

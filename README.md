@@ -22,10 +22,18 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
 - `MorphoPool` is new. It holds the Morpho position, counts each depositor's shares, and works out interest up to this second with
   the same sums as Morpho.
 - `RateOracle.current` never returns less than the last reading. Aave's indexes only grow. Morpho's supply index falls when it
-  writes off a loan, and rounding can take a hair off the borrow index. Without this, one written-off loan would have stopped every
-  withdrawal.
+  writes off a loan, rounding can take a hair off the borrow index, and that one starts again from one when every loan is paid
+  back. A fall counts as standing still, and growth after it counts from the first second.
+- Nothing opens in a second in which someone already used the Morpho market, and prices also look at the last hour or two. Morpho
+  lends its cash for the length of one call for free, which would otherwise let a buyer hide a jump of the rate.
+- Payouts give what there is and keep the rest owed. Only the one who is paid can choose a deposit in Morpho instead of USDG.
+- Depositors leave a tenth of what belongs to positions behind them (`COVER`), and nothing opens without it.
+- A pause stands for at least 48 hours.
 - `DeployMainnet.s.sol`: the market, its settings, and a check that the pool's code is ours.
-- Names and comments. The logic of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
+- Names and comments. The rest of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
+
+The fifth audit looked at this version and found 3 medium, 5 low and 4 info issues. All are fixed or listed below, with tests in
+`test/audit/`: `FifthMorpho`, `HeldPayout` and `PaceCast`.
 
 ## How a position works
 
@@ -49,9 +57,9 @@ Doing it in parts gives every day the same index as doing it at once.
 
 1. `vault.grossAssets() >= book.reserved()`, give or take a few units of rounding.
 2. `reserved` is exactly the sum of `maxPayout + fee` over open positions, and returns to zero when all have ended.
-3. Nobody can stop a holder closing or settling, or a depositor withdrawing money that backs nothing, down to `exitUtil`:
-   those who stay never end up with positions using more than that share of their money (50% on mainnet). One address the token
-   refuses to pay never blocks anyone else (`owed`, `payOwed`).
+3. Nobody can stop a holder closing or settling, or a depositor withdrawing money that backs nothing, down to `exitUtil`
+   and `COVER`: those who stay never end up with positions using more than that share of their money (50% on mainnet), nor with less
+   than a tenth of what belongs to positions. One address the token refuses to pay never blocks anyone else (`owed`, `payOwed`).
 4. No setting changes the value of a position that is already open.
 5. Opening and closing at once never makes money. Closing early never pays for a rise in rates that has not accrued.
 6. The governor (a 48 hour timelock) cannot take money out, only change prices for new positions inside hard limits, the
@@ -72,22 +80,29 @@ Doing it in parts gives every day the same index as doing it at once.
   that all locks and caps together can ever pay is set aside from depositors' money, and at most 40% of that money is at risk.
 - **Morpho can write off loans.** If USDe falls faster than loans against it can be closed, everyone who lent shares the loss, the
   vault included. Depositors carry it first. If it is larger than what they own, positions are paid from what is left, first come,
-  first served. The keeper pauses new positions when it sees one, if it has the guardian's key.
-- **After a write-off the supply rate reads as zero** in the averages until the index passes its old height, so no fixed deposits
-  are sold for a while.
-- **If every loan is paid back, Morpho starts its borrow index again from one**, and the rate reads as zero until it passes its old
-  height. Locks and caps then pay less than new loans cost. This takes all 350M being paid back.
+  first served, and the rest stays owed. Nobody can deposit then until positions are covered again. The keeper pauses new positions
+  when it sees one, if it has the guardian's key.
+- **A depositor whose withdrawal is ready can leave just before a write-off.** A loan under water can be seen beforehand, and whoever
+  closes it picks the moment. Those who stay then carry the whole loss. `COVER` keeps them from being left with too little.
+- **About one second in twenty nothing can open**, because someone else used the market in it. Someone who pays for a transaction every
+  second can keep new positions from opening. Closing, settling and withdrawing never wait.
+- **For the first hour or so after a jump of Morpho's rate**, someone with millions of their own, not borrowed for one call, can push it
+  back for a second and open at the averages from before. The size limits bound that.
+- **"The rate now" is the average since Morpho last counted interest**, which is usually less than a minute ago. In a market nobody uses
+  it would lag behind a rate that climbs by itself.
 - **Morpho's owner can take up to a quarter of the interest that lenders earn.** Today it takes nothing. It can change nothing else here.
 - **Rewards that others hand out for lending on Morpho** go to `MorphoPool` and cannot be collected.
 - **When rates fall, depositors can take out less for a while.** Positions can then still cost them more than on the first day,
   and those who stay must never carry more than `exitUtil`.
 - **The governor is trusted to set sensible prices** for new positions, 48 hours ahead and in public.
-- **Morpho, its rate model, and the price feed of its market are trusted.** When Morpho has no cash, payouts are made in `MorphoPool`
-  receipts, which anyone can turn into USDG there once there is cash.
+- **Morpho, its rate model, and the price feed of its market are trusted.** When Morpho has no cash, a payout waits in the vault
+  until there is some. Whoever is owed can call `payOwed` to take `MorphoPool` receipts at once, which turn into USDG there later.
+- **Anyone can lend to Morpho on `MorphoPool`'s behalf.** That money belongs to nobody and cannot be taken out. Morpho then holds more
+  for the pool than `totalShares` says, never less.
 - **The token issuers are trusted.** If one blocks the vault itself, its money is stuck.
 - **Fee-on-transfer and rebasing assets are not supported.** Mainnet uses USDG only.
 - **Depositors can keep part of their money ready to leave** by asking again and again from several addresses. They still
-  carry every loss up to the second they claim, losses build up slowly, and money that is waiting does not count when new
+  carry every loss up to the second they claim, losses from rates build up slowly, and money that is waiting does not count when new
   positions are priced or limited.
 - **Asking to leave can raise the price of new positions**, and staying after all does not undo that for some days. Buyers are
   protected by the limits they set, depositors who stay by the higher price.

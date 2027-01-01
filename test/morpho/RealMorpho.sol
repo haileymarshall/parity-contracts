@@ -94,6 +94,17 @@ abstract contract RealMorpho is Base {
         }
     }
 
+    /// Nothing opens in a second in which Morpho was already used, by the vault or by anyone else.
+    function openAs(address who, ParityBook.Kind k, uint256 term, uint256 n, uint256 strike)
+        internal
+        virtual
+        override
+        returns (uint256, ParityBook.Quote memory)
+    {
+        if (MORPHO.market(id).lastUpdate == block.timestamp) skip(1);
+        return super.openAs(who, k, term, n, strike);
+    }
+
     function idle() internal view returns (uint256) {
         return usd.balanceOf(address(MORPHO));
     }

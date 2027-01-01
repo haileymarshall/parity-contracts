@@ -136,8 +136,11 @@ contract MorphoPool is ILendingPool, ReentrancyGuardTransient {
         return _index(m.totalBorrowAssets, m.totalBorrowShares);
     }
 
-    /// @notice Only the fields that mean something here. Rates are yearly, before compounding, in RAY. Nobody can freeze or pause a
-    ///         Morpho market, so `configuration` is always zero.
+    /// @notice Only the fields that mean something here. Rates are yearly, before compounding, in RAY: the average since Morpho last
+    ///         counted interest, for the amounts lent and borrowed now.
+    /// @dev    Morpho lends its cash for the length of one call for free, so within one transaction anyone can set these rates to
+    ///         what suits them. Doing so leaves a trace: Morpho has then counted interest this very second. `configuration` says so
+    ///         with the bit that means frozen in Aave, and no new position opens until the next second. Nothing else looks at it.
     function getReserveData(address asset_) external view only(asset_) returns (ReserveData memory d) {
         (Market memory m, uint256 rate) = _market();
         d.liquidityIndex = _index(m.totalSupplyAssets, m.totalSupplyShares).toUint128();
@@ -147,7 +150,8 @@ contract MorphoPool is ILendingPool, ReentrancyGuardTransient {
         if (m.totalSupplyAssets != 0) {
             d.currentLiquidityRate = (rate.mulDiv(m.totalBorrowAssets, m.totalSupplyAssets) * (WAD - m.fee) / WAD).toUint128();
         }
-        d.lastUpdateTimestamp = uint40(block.timestamp);
+        d.lastUpdateTimestamp = uint40(m.lastUpdate);
+        if (m.lastUpdate == block.timestamp) d.configuration = 1 << 57;
         d.aTokenAddress = address(this);
         d.interestRateStrategyAddress = irm;
     }
@@ -168,7 +172,7 @@ contract MorphoPool is ILendingPool, ReentrancyGuardTransient {
     }
 
     /// @dev The market as it would be if Morpho counted interest up to now, with exactly its own sums (`_accrueInterest`), and
-    ///      the borrow rate a second that they use.
+    ///      the borrow rate a second that they use. `lastUpdate` stays as Morpho has it.
     function _market() internal view returns (Market memory m, uint256 rate) {
         m = morpho.market(marketId);
         rate = IIrm(irm).borrowRateView(_params(), m);
@@ -184,6 +188,5 @@ contract MorphoPool is ILendingPool, ReentrancyGuardTransient {
             fee = fee.mulDiv(m.totalSupplyShares + VIRTUAL_SHARES, m.totalSupplyAssets - fee + VIRTUAL_ASSETS);
             m.totalSupplyShares = (m.totalSupplyShares + fee).toUint128();
         }
-        m.lastUpdate = uint128(block.timestamp);
     }
 }

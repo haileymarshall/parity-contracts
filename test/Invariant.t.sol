@@ -31,6 +31,7 @@ contract InvariantTest is Base {
         uint256[4] memory terms = [uint256(7 days), 30 days, 90 days, 180 days];
         n = bound(n, 10e6, 3_000_000e6);
         strike = kind == CAP ? book.strikeAt(strike % 5) : 0;
+        if (oracle.frozen(address(usd))) skip(1);
         vm.prank(alice);
         try book.open(kind, terms[t % 4], n, strike, kind == EARN ? 0 : 10e18, type(uint256).max, 0, alice) returns (uint256 id, ParityBook.Quote memory) {
             ids.push(id);
