@@ -15,6 +15,23 @@ deposit earns, or cap what a loan can cost. Not deployed yet.
 | `PositionRenderer` | On-chain image for a position, and a list of what someone holds |
 | `testnet/` | Stand-in for Morpho and free test tokens. Never deployed on mainnet |
 
+## On Robinhood Chain (4663), since 2 January 2027
+
+Source published on Sourcify. Positions open on 10 January 2027, 00:00 UTC. Some of these addresses are other contracts of ours on Ink,
+because the same wallet launched both.
+
+| Contract | Address |
+| :-- | :-- |
+| `ParityBook` (positions) | `0xb6e1A155E62577Fc4655A0bBcb1986ee040cA11f` |
+| `ParityVault` (deposits) | `0x0c66d77cE2b6aa9968442E992b9903C972c57475` |
+| `ParityOrders` | `0xcF933D8817257b112bc02D8d8C8Db0023558EB3B` |
+| `RateOracle` | `0x8e382F1a78Fa7e51CceA62D00d61DA10379EC4D9` |
+| `MorphoPool` | `0x67613B2430A8DDF76E674CE3A17E7Bb170B4dcDC` |
+| `ParityTimelock` | `0x8665a1A0f2D499A8200e1aF403595da395E75eB1` |
+| `PositionRenderer` | `0x62b501859be1234f0dD41E92a355Dd5e659C36Df` |
+| Safe, 2 of 3: proposes changes, gets the protocol's fees until the token is there | `0xBB287d216C9fDF9b1b32b210b957ff8131ae78C2` |
+| Guardian, can only pause new positions | `0xc7c6Cb102F1D5B7932D87493729aCD1c71Ea6822` |
+
 ## What changed from the version audited on Ink
 
 The Ink version followed Tydro, an Aave v3 market, and was audited four times. This one differs only here:
