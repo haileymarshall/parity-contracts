@@ -57,9 +57,8 @@ contract DeployMainnet is Script {
     uint256 internal constant DEPOSIT_CAP = 250_000e6;
 
     function run() external {
-        address admin = vm.envAddress("ADMIN"); // proposes changes, 48 hours ahead. Should be a multisig
+        address admin = vm.envAddress("ADMIN"); // proposes changes, 48 hours ahead, and keeps the fees at first. Should be a multisig
         address guardian = vm.envAddress("GUARDIAN"); // can stop new positions
-        IERC20Metadata token = IERC20Metadata(vm.envAddress("TOKEN")); // launched on its own, before this
         RateOracle oracle = RateOracle(vm.envAddress("ORACLE"));
         check(oracle);
         uint256 first = vm.envUint("ORACLE_DAY"); // day number of its first reading
@@ -69,7 +68,7 @@ contract DeployMainnet is Script {
         bool right = first < today ? next != 0 : first == today && oracle.lastObservation(Robinhood.USDG).time >= today * 1 days;
         require(before == 0 && right, "wrong ORACLE_DAY");
         vm.startBroadcast();
-        (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock) = deploy(oracle, admin, guardian, token);
+        (ParityBook book, ParityOrders orders, ParityTimelock timelock) = deploy(oracle, admin, guardian);
         vm.stopBroadcast();
 
         string memory j = "d";
@@ -82,8 +81,6 @@ contract DeployMainnet is Script {
         // Quotes need the midnight of seven days ago, and the first midnight on record is the one after the first reading.
         vm.serializeUint(j, "opens", (vm.envUint("ORACLE_DAY") + 8) * 1 days);
         vm.serializeAddress(j, "timelock", address(timelock));
-        vm.serializeAddress(j, "token", address(auction.token()));
-        vm.serializeAddress(j, "auction", address(auction));
         vm.serializeAddress(j, "pool", address(oracle.pool()));
         vm.serializeAddress(j, "morpho", address(Robinhood.MORPHO));
         vm.serializeBytes32(j, "marketId", Robinhood.MARKET);
@@ -102,9 +99,10 @@ contract DeployMainnet is Script {
         require(address(oracle).codehash == address(new RateOracle(ILendingPool(pool), 24 hours, 7)).codehash, "not our oracle");
     }
 
-    function deploy(RateOracle oracle, address admin, address guardian, IERC20Metadata token)
+    /// @dev Protocol fees go to `admin` until the token is there. See `DeployAuction`.
+    function deploy(RateOracle oracle, address admin, address guardian)
         public
-        returns (ParityBook book, ParityOrders orders, BurnAuction auction, ParityTimelock timelock)
+        returns (ParityBook book, ParityOrders orders, ParityTimelock timelock)
     {
         require(block.chainid == 4663, "Robinhood Chain only");
         require(oracle.window() == 24 hours && oracle.anchorDays() == 7, "wrong oracle");
@@ -114,18 +112,34 @@ contract DeployMainnet is Script {
         require(IERC20Metadata(Robinhood.USDG).decimals() == 6, "decimals");
 
         require(admin != address(0) && guardian != address(0), "missing address");
-        // The auction's prices, from 1,000 to a million to start with, are meant for about a billion tokens.
-        require(token.decimals() == 18 && token.totalSupply() >= 100_000_000e18 && token.totalSupply() <= 10_000_000_000e18, "odd token");
 
         timelock = new ParityTimelock(admin);
-        address[] memory fees = new address[](1);
-        fees[0] = Robinhood.USDG;
-        auction = new BurnAuction(token, 1_000_000e18, fees);
         book = new ParityBook(
-            IERC20Metadata(Robinhood.USDG), IERC20(receipt), oracle, DEPOSIT_CAP, address(timelock), guardian, address(auction), new PositionRenderer(), Robinhood.settings()
+            IERC20Metadata(Robinhood.USDG), IERC20(receipt), oracle, DEPOSIT_CAP, address(timelock), guardian, admin, new PositionRenderer(), Robinhood.settings()
         );
         ParityBook[] memory books = new ParityBook[](1);
         books[0] = book;
         orders = new ParityOrders(books);
+    }
+}
+
+/// @notice Step three, once the token is launched: the auction that gives fees only to whoever burns the token for them. The admin then has
+///         the timelock call `book.setFeeSink(auction)`, 48 hours ahead; `callData` is what it has to schedule, and then carry out.
+contract DeployAuction is Script {
+    function run() external returns (BurnAuction auction, bytes memory callData) {
+        require(block.chainid == 4663, "Robinhood Chain only");
+        IERC20Metadata token = IERC20Metadata(vm.envAddress("TOKEN"));
+        vm.startBroadcast();
+        (auction, callData) = deploy(token);
+        vm.stopBroadcast();
+    }
+
+    function deploy(IERC20Metadata token) public returns (BurnAuction auction, bytes memory callData) {
+        // The auction's prices, from 1,000 to a million to start with, are meant for about a billion tokens.
+        require(token.decimals() == 18 && token.totalSupply() >= 100_000_000e18 && token.totalSupply() <= 10_000_000_000e18, "odd token");
+        address[] memory fees = new address[](1);
+        fees[0] = Robinhood.USDG;
+        auction = new BurnAuction(token, 1_000_000e18, fees);
+        callData = abi.encodeCall(ParityBook.setFeeSink, (address(auction)));
     }
 }

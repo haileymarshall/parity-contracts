@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {Test, console} from "forge-std/Test.sol";
 import {IERC20Metadata, IERC20} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {ParityTimelock} from "../src/ParityTimelock.sol";
-import {DeployMainnet, Robinhood} from "../script/DeployMainnet.s.sol";
+import {DeployMainnet, DeployAuction, Robinhood} from "../script/DeployMainnet.s.sol";
 import {ParityOrders} from "../src/ParityOrders.sol";
 import {RateOracle} from "../src/RateOracle.sol";
 import {ParityBook, IRenderer} from "../src/ParityBook.sol";
@@ -13,6 +13,7 @@ import {PositionRenderer} from "../src/PositionRenderer.sol";
 import {ILendingPool} from "../src/interfaces/ILendingPool.sol";
 import {ParityToken} from "../src/testnet/ParityToken.sol";
 import {MorphoPool} from "../src/MorphoPool.sol";
+import {BurnAuction} from "../src/BurnAuction.sol";
 
 /// @dev Runs against the real Morpho on Robinhood Chain: ROBINHOOD_RPC=... forge test --mc ForkTest
 contract ForkTest is Test {
@@ -87,7 +88,6 @@ contract ForkTest is Test {
     /// The mainnet script itself, with the settings it will launch with.
     function test_mainnetLaunch() public {
         DeployMainnet d = new DeployMainnet();
-        IERC20Metadata token = IERC20Metadata(address(new ParityToken(address(3))));
         MorphoPool pool = new MorphoPool(Robinhood.MORPHO, Robinhood.MARKET);
         RateOracle oracle = new RateOracle(pool, 24 hours, 7);
         d.check(oracle);
@@ -95,9 +95,10 @@ contract ForkTest is Test {
         vm.expectRevert("not our oracle");
         d.check(other);
         vm.expectRevert("no readings yet");
-        d.deploy(oracle, address(1), address(2), token);
+        d.deploy(oracle, address(1), address(2));
         oracle.poke(Robinhood.USDG);
-        (ParityBook book, ParityOrders orders,, ParityTimelock lock) = d.deploy(oracle, address(1), address(2), token);
+        (ParityBook book, ParityOrders orders, ParityTimelock lock) = d.deploy(oracle, address(1), address(2));
+        assertEq(book.feeSink(), address(1));
         assertEq(book.governor(), address(lock));
         assertEq(lock.getMinDelay(), 48 hours);
         assertTrue(orders.isBook(address(book)));
@@ -128,5 +129,33 @@ contract ForkTest is Test {
         }
         assertEq(book.reserved(), 0);
         assertGt(vault.convertToAssets(vault.balanceOf(address(this))), 20_000e6);
+        assertGt(IERC20(Robinhood.USDG).balanceOf(address(1)), 0);
+        _tokenComesLater(book, lock);
+    }
+
+    /// The token is launched after everything else. From then on fees go to the auction, which only gives them to who burns it.
+    function _tokenComesLater(ParityBook book, ParityTimelock lock) internal {
+        ParityToken token = new ParityToken(address(5));
+        (BurnAuction auction, bytes memory data) = new DeployAuction().deploy(IERC20Metadata(address(token)));
+        vm.prank(address(1));
+        lock.schedule(address(book), 0, data, 0, 0, 48 hours);
+        vm.expectRevert();
+        lock.execute(address(book), 0, data, 0, 0);
+        skip(48 hours);
+        lock.execute(address(book), 0, data, 0, 0);
+        assertEq(book.feeSink(), address(auction));
+        book.oracle().poke(Robinhood.USDG);
+        skip(1);
+        book.open(ParityBook.Kind.LOCK, 30 days, 5_000e6, 0, 1e18, type(uint256).max, 0, address(5));
+        uint256 pot = IERC20(Robinhood.USDG).balanceOf(address(auction));
+        assertGt(pot, 0);
+        skip(3 days);
+        address[] memory list = new address[](1);
+        list[0] = Robinhood.USDG;
+        vm.startPrank(address(5));
+        token.approve(address(auction), type(uint256).max);
+        auction.buy(list, address(6), 0, type(uint256).max);
+        vm.stopPrank();
+        assertEq(IERC20(Robinhood.USDG).balanceOf(address(6)), pot);
     }
 }

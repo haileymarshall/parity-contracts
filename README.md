@@ -30,7 +30,8 @@ The Ink version followed Tydro, an Aave v3 market, and was audited four times. T
 - Payouts give what there is and keep the rest owed. Only the one who is paid can choose a deposit in Morpho instead of USDG.
 - Depositors leave a tenth of what belongs to positions behind them (`COVER`), and nothing opens without it.
 - A pause stands for at least 48 hours.
-- The token is no longer part of this. `BurnAuction` is given its address at launch, and burns by sending to `0x…dEaD`.
+- The token is no longer part of this. `BurnAuction` is given its address, and burns by sending to `0x…dEaD`. The token comes after the
+  launch: until then the protocol's half of the fees goes to the multisig that proposes changes. Then the timelock points it at the auction.
 - `DeployMainnet.s.sol`: the market, its settings, and a check that the pool's code is ours.
 - Names and comments. The rest of `ParityBook`, `ParityVault` and `ParityOrders` is the same.
 
